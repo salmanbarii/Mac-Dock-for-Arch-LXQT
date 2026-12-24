@@ -1,0 +1,39 @@
+# MacDock configuration
+# Copy to ~/.config/macdock/config (install.sh does this for you).
+
+# Apps pinned to the dock, in order. Use .desktop file names from
+# /usr/share/applications or ~/.local/share/applications.
+pinned=ai.opencode.desktop.desktop,brave-browser.desktop,fastclient.desktop,discord.desktop,ytm-rs.desktop,pcmanfm-qt.desktop,qterminal.desktop
+
+# Base icon size in pixels (the hovered icon grows to icon_size * max_scale).
+icon_size=40
+gap=6
+pad=10
+
+# Shelf geometry.  The dock floats over the bottom of the screen and reserves
+# no work area: maximized windows fill the whole screen behind it.
+shelf_height=62
+bottom_gap=5
+# Extra overlay headroom above the shelf for lifted icons, the tooltip and the
+# live backdrop strip captured on hover.
+shadow_top=8
+overflow_height=52
+
+# Magnification and spring animation.
+max_scale=1.55
+bump_radius=2.15
+stiffness=430
+damping=34
+dot_size=3.6
+
+# Extras.
+tray_size=20
+show_launcher=1
+enable_tray=1
+enable_clock=1
+enable_volume=1
+enable_trash=1
+clock_24h=1
+# Auto-hide: slide the dock away after opening an app or moving off it, and
+# slide it back up when the cursor reaches the bottom edge of the screen.
+auto_hide=1

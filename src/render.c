@@ -1,0 +1,1475 @@
+#include "macdock.h"
+
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/shape.h>
+#include <cairo/cairo.h>
+
+#include <ctype.h>
+#include <malloc.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define SHELF_RADIUS 26.0
+
+static int s_render_hover; /* whether the frame currently being built is in hover mode */
+
+/* ------------------------------------------------------------------ */
+/* Small drawing helpers                                              */
+/* ------------------------------------------------------------------ */
+
+static void rr(cairo_t *cr, double x, double y, double w, double h, double r)
+{
+    if (r < 0) r = 0;
+    if (r > w * 0.5) r = w * 0.5;
+    if (r > h * 0.5) r = h * 0.5;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r, r, -M_PI * 0.5, 0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0, M_PI * 0.5);
+    cairo_arc(cr, x + r, y + h - r, r, M_PI * 0.5, M_PI);
+    cairo_arc(cr, x + r, y + r, r, M_PI, M_PI * 1.5);
+    cairo_close_path(cr);
+}
+
+static void set_font(cairo_t *cr, double px, int bold)
+{
+    cairo_select_font_face(cr, "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL,
+                           bold ? CAIRO_FONT_WEIGHT_BOLD : CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, px);
+}
+
+static double shelf_radius(void)
+{
+    double r = g.cfg.shelf_height * 0.36;
+    if (r > SHELF_RADIUS) r = SHELF_RADIUS;
+    if (r < 10.0) r = 10.0;
+    return r;
+}
+
+/*
+ * Integer bounding box of the shelf plus its anti-aliasing margin for a
+ * shelf of width W.  The box coordinates are relative to the dock window.
+ */
+static void compute_box(double W, int *x, int *y, int *w, int *h)
+{
+    double raw_x = (g.sw - W) * 0.5 - SHELF_AA_MARGIN;
+    double raw_y = g.shelf_y - SHELF_AA_MARGIN;
+    int bx = (int)floor(raw_x);
+    int by = (int)floor(raw_y);
+    double offx = raw_x - bx;
+    double offy = raw_y - by;
+    int bw = (int)ceil(offx + W + 2.0 * SHELF_AA_MARGIN);
+    int bh = (int)ceil(offy + g.cfg.shelf_height + 2.0 * SHELF_AA_MARGIN);
+    *x = bx;
+    *y = by;
+    *w = bw;
+    *h = bh;
+}
+
+/* ------------------------------------------------------------------ */
+/* Geometry and right-cluster layout                                  */
+/* ------------------------------------------------------------------ */
+
+static double trash_w(void)
+{
+    double w = g.cfg.icon_size * 0.74;
+    return w < 28.0 ? 28.0 : w;
+}
+
+static double volume_w(void)
+{
+    double w = g.cfg.icon_size * 0.52;
+    return w < 22.0 ? 22.0 : w;
+}
+
+static double clock_w(void)
+{
+    double w = g.cfg.icon_size * 0.86;
+    return w < 38.0 ? 38.0 : w;
+}
+
+/*
+ * Build the fixed-width right hand cluster.
+ * Returns the number of items; *total includes all widths and gaps between
+ * those items, but not the gap before the first right-hand item.
+ */
+static int build_right_layout(RightKind *kinds, double *widths, int *tray_index,
+                              double *total)
+{
+    int n = 0;
+    double t = 0.0;
+    int ti = 0;
+    double gap = g.cfg.gap;
+
+#define ADD_ITEM(k, w, tidx)                                                   \
+    do {                                                                       \
+        if (n < MAX_RIGHT_ITEMS) {                                             \
+            if (n > 0)                                                         \
+                t += gap;                                                      \
+            kinds[n] = (k);                                                    \
+            widths[n] = (w);                                                   \
+            if (tray_index)                                                    \
+                tray_index[n] = (tidx);                                        \
+            t += (w);                                                          \
+            n++;                                                               \
+        }                                                                      \
+    } while (0)
+
+    ADD_ITEM(RIGHT_SEP, 1.0, -1);
+    if (g.cfg.enable_trash)
+        ADD_ITEM(RIGHT_TRASH, trash_w(), -1);
+    for (int i = 0; i < g.ntray; i++)
+        ADD_ITEM(RIGHT_TRAY, (double)g.cfg.tray_size, ti++);
+    if (g.cfg.enable_volume)
+        ADD_ITEM(RIGHT_VOLUME, volume_w(), -1);
+    if (g.cfg.enable_clock)
+        ADD_ITEM(RIGHT_CLOCK, clock_w(), -1);
+#undef ADD_ITEM
+
+    if (total)
+        *total = t;
+    return n;
+}
+
+void layout_update_right_items(void)
+{
+    RightKind kinds[MAX_RIGHT_ITEMS];
+    double widths[MAX_RIGHT_ITEMS];
+    int tray_idx[MAX_RIGHT_ITEMS];
+    double total = 0;
+    int n = build_right_layout(kinds, widths, tray_idx, &total);
+
+    double sx = (g.sw - g.shelf_w) * 0.5;
+    double x = sx + g.shelf_w - g.cfg.pad - total;
+    for (int i = 0; i < n; i++) {
+        g.ritems[i].kind = kinds[i];
+        g.ritems[i].x = x;
+        g.ritems[i].w = widths[i];
+        g.ritems[i].tray_index = tray_idx[i];
+        x += widths[i] + g.cfg.gap;
+    }
+    g.nritems = n;
+    g.right_width = total;
+}
+
+static void clamp_shelf_values(void)
+{
+    /* Keep the shelf inside the screen even if the user pins a silly number of apps. */
+    double maxw = g.sw - 2.0 * SHELF_AA_MARGIN - 4.0;
+    if (g.shelf_w > maxw) g.shelf_w = maxw;
+    if (g.shelf_tw > maxw) g.shelf_tw = maxw;
+    if (g.shelf_w < 60.0) g.shelf_w = 60.0;
+}
+
+void geom_init(void)
+{
+    g.sw = DisplayWidth(g.dpy, g.screen);
+    g.sh = DisplayHeight(g.dpy, g.screen);
+
+    /* Estimate how many icons the pinned list will yield. */
+    int est_apps = g.cfg.show_launcher ? 1 : 0;
+    for (int i = 0; i < g.cfg.npinned; i++) {
+        if (entry_find_by_id(g.cfg.pinned[i]))
+            est_apps++;
+    }
+
+    /* Shrink the icons a little on narrow screens. */
+    RightKind kt[MAX_RIGHT_ITEMS];
+    double wt[MAX_RIGHT_ITEMS];
+    double right_total = 0;
+    int ntray_est = g.cfg.enable_tray ? 2 : 0;
+    int save_ntray = g.ntray;
+    g.ntray = ntray_est;
+    build_right_layout(kt, wt, NULL, &right_total);
+    g.ntray = save_ntray;
+
+    int nitems = est_apps + 1 + (g.cfg.enable_trash ? 1 : 0) + ntray_est +
+                 (g.cfg.enable_volume ? 1 : 0) + (g.cfg.enable_clock ? 1 : 0);
+    double est = 2.0 * g.cfg.pad + est_apps * (double)g.cfg.icon_size +
+                 (nitems - 1) * (double)g.cfg.gap + right_total;
+    double max_est = g.sw * 0.84;
+    if (est > max_est && est_apps > 0) {
+        double avail = max_est - 2.0 * g.cfg.pad - right_total -
+                       (nitems - 1) * (double)g.cfg.gap;
+        double new_size = floor(avail / est_apps);
+        if (new_size < 34.0) new_size = 34.0;
+        g.cfg.icon_size = (int)new_size;
+        if (g.cfg.shelf_height < g.cfg.icon_size + 26)
+            g.cfg.shelf_height = g.cfg.icon_size + 26;
+    }
+
+    g.reserve = g.cfg.shadow_top + g.cfg.shelf_height + g.cfg.bottom_gap;
+    g.win_w = g.sw;
+    g.win_h = g.cfg.overflow_h + g.reserve;
+    g.win_x = 0;
+    g.win_y = g.sh - g.win_h;
+    g.shelf_y = g.cfg.overflow_h + g.cfg.shadow_top;
+    g.hidden_offset = (double)(g.win_h - g.shelf_y + SHELF_AA_MARGIN);
+    g.icon_px = (int)ceil(g.cfg.icon_size * g.cfg.max_scale) + 2;
+    if (g.icon_px < 48)
+        g.icon_px = 48;
+    g.max_grow = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Live backdrop capture and glass shelf                              */
+/* ------------------------------------------------------------------ */
+
+static unsigned int mask_component(unsigned long p, unsigned long mask)
+{
+    if (!mask)
+        return 0;
+    int shift = __builtin_ctzll(mask);
+    unsigned long max = mask >> shift;
+    unsigned long v = (p & mask) >> shift;
+    if (max == 0)
+        return 0;
+    return (unsigned int)((v * 255UL + max / 2) / max);
+}
+
+static cairo_surface_t *capture_root_rect(int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0)
+        return NULL;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g.sw) w = g.sw - x;
+    if (y + h > g.sh) h = g.sh - y;
+    if (w <= 0 || h <= 0)
+        return NULL;
+
+    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    uint32_t *dst = (uint32_t *)cairo_image_surface_get_data(s);
+    int stride = cairo_image_surface_get_stride(s) / 4;
+
+    XImage *img = XGetImage(g.dpy, g.root, x, y, (unsigned)w, (unsigned)h,
+                            AllPlanes, ZPixmap);
+    if (!img)
+        return NULL;
+
+    for (int yy = 0; yy < h; yy++) {
+        for (int xx = 0; xx < w; xx++) {
+            unsigned long p = XGetPixel(img, xx, yy);
+            unsigned int r = mask_component(p, img->red_mask);
+            unsigned int gg = mask_component(p, img->green_mask);
+            unsigned int b = mask_component(p, img->blue_mask);
+            dst[yy * stride + xx] = 0xff000000u | (r << 16) | (gg << 8) | b;
+        }
+    }
+    XDestroyImage(img);
+    cairo_surface_mark_dirty(s);
+    return s;
+}
+
+void backdrop_free_hover(void)
+{
+    if (g.hover_bg) {
+        cairo_surface_destroy(g.hover_bg);
+        g.hover_bg = NULL;
+    }
+    g.hover_bg_clean = 0;
+}
+
+static cairo_surface_t *fallback_background(int w, int h)
+{
+    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t *cr = cairo_create(s);
+    cairo_set_source_rgb(cr, 0.09, 0.11, 0.15);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    return s;
+}
+
+/*
+ * Capture a fresh slice of the real screen behind the shelf while the dock
+ * does not cover it (startup before mapping, or while it is slid off-screen).
+ * The slice is slightly larger than the shelf so the anti-aliased rounded
+ * corners can blend into the actual window/wallpaper behind the dock.
+ */
+void backdrop_capture_idle(void)
+{
+    double W = g.shelf_tw;
+    if (W < 10.0)
+        W = g.shelf_w;
+    if (g.shelf_w > W)
+        W = g.shelf_w; /* cover the old size too while shrinking */
+    int bx, by, bw, bh;
+    compute_box(W, &bx, &by, &bw, &bh);
+    int sx = bx, sy = by, sw = bw, sh = bh;
+    if (sx < 0) { sw += sx; sx = 0; }
+    if (sy < 0) { sh += sy; sy = 0; }
+    if (sx + sw > g.win_w) sw = g.win_w - sx;
+    if (sy + sh > g.win_h) sh = g.win_h - sy;
+    if (sw <= 0 || sh <= 0)
+        return;
+
+    cairo_surface_t *cap = capture_root_rect(g.win_x + sx, g.win_y + sy, sw, sh);
+    if (!cap)
+        cap = fallback_background(sw, sh);
+
+    if (g.idle_bg)
+        cairo_surface_destroy(g.idle_bg);
+    g.idle_bg = cap;
+    g.idle_bg_x = sx;
+    g.idle_bg_y = sy;
+    g.idle_bg_w = sw;
+    g.idle_bg_h = sh;
+    g.idle_bg_shelf_w = g.shelf_tw;
+}
+
+/*
+ * Called just before the bounding shape expands on hover.  While idle the
+ * shape only covers the small shelf box, so everything else in the dock
+ * window area is not drawn by us: XGetImage returns the live screen content
+ * (maximized windows, wallpaper, whatever is there).  Replaying that capture
+ * while the shape is expanded makes the lifted icons and tooltip look
+ * transparent even without a compositor.
+ */
+void backdrop_refresh_hover(void)
+{
+    backdrop_free_hover();
+    cairo_surface_t *s = capture_root_rect(g.win_x, g.win_y, g.win_w, g.win_h);
+    if (!s)
+        s = fallback_background(g.win_w, g.win_h);
+    g.hover_bg = s;
+}
+
+/*
+ * Capture the full hover backdrop while the dock is slid completely off-screen.
+ * At that point the visible screen rect at the resting position is unobstructed,
+ * so the capture contains only the real content behind the dock.  Keeping it
+ * around lets hover magnification start immediately as the dock rises instead
+ * of waiting for the slide-in to finish.
+ */
+void backdrop_capture_hover_hidden(void)
+{
+    backdrop_refresh_hover();
+    g.hover_bg_clean = 1;
+}
+
+/*
+ * The glass shelf is a self-contained anti-aliased surface with a small
+ * transparent margin.  The margin is composited over the captured background
+ * slice, which gives smooth rounded corners while the outer window shape
+ * stays a plain rectangle (no 1-bit shape stair-stepping).
+ */
+void render_build_shelf(void)
+{
+    if (g.shelf_w < 10)
+        return;
+    double M = SHELF_AA_MARGIN;
+    double W = g.shelf_w;
+    double H = g.cfg.shelf_height;
+    double R = shelf_radius();
+
+    double raw_x = (g.sw - W) * 0.5 - M;
+    double raw_y = g.shelf_y - M;
+    int draw_x = (int)floor(raw_x);
+    int draw_y = (int)floor(raw_y);
+    double offx = raw_x - draw_x;
+    double offy = raw_y - draw_y;
+    int iw = (int)ceil(offx + W + 2.0 * M);
+    int ih = (int)ceil(offy + H + 2.0 * M);
+
+    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, iw, ih);
+    cairo_t *cr = cairo_create(s);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+    double x0 = offx + M;
+    double y0 = offy + M;
+
+    cairo_save(cr);
+    rr(cr, x0, y0, W, H, R);
+    cairo_clip(cr);
+
+    /* deep slate glass body */
+    cairo_pattern_t *base = cairo_pattern_create_linear(0, y0, 0, y0 + H);
+    cairo_pattern_add_color_stop_rgba(base, 0.00, 0.33, 0.38, 0.50, 1.0);
+    cairo_pattern_add_color_stop_rgba(base, 0.42, 0.24, 0.29, 0.40, 1.0);
+    cairo_pattern_add_color_stop_rgba(base, 1.00, 0.12, 0.15, 0.22, 1.0);
+    cairo_set_source(cr, base);
+    cairo_paint(cr);
+    cairo_pattern_destroy(base);
+
+    /* cool light pools for depth and a frosted feel */
+    double r1 = fmax(W * 0.46, H * 1.7);
+    cairo_pattern_t *glow = cairo_pattern_create_radial(x0 + W * 0.20, y0 + H * 0.05, 0,
+                                                        x0 + W * 0.20, y0 + H * 0.05, r1);
+    cairo_pattern_add_color_stop_rgba(glow, 0.00, 0.62, 0.73, 1.00, 0.24);
+    cairo_pattern_add_color_stop_rgba(glow, 0.55, 0.50, 0.60, 0.90, 0.07);
+    cairo_pattern_add_color_stop_rgba(glow, 1.00, 0.45, 0.55, 0.85, 0.0);
+    cairo_set_source(cr, glow);
+    cairo_rectangle(cr, x0, y0, W, H);
+    cairo_fill(cr);
+    cairo_pattern_destroy(glow);
+
+    double r2 = fmax(W * 0.34, H * 1.4);
+    cairo_pattern_t *glow2 = cairo_pattern_create_radial(x0 + W * 0.76, y0, 0,
+                                                         x0 + W * 0.76, y0, r2);
+    cairo_pattern_add_color_stop_rgba(glow2, 0.00, 0.64, 0.54, 0.96, 0.13);
+    cairo_pattern_add_color_stop_rgba(glow2, 1.00, 0.50, 0.42, 0.82, 0.0);
+    cairo_set_source(cr, glow2);
+    cairo_rectangle(cr, x0, y0, W, H);
+    cairo_fill(cr);
+    cairo_pattern_destroy(glow2);
+
+    /* top sheen */
+    cairo_pattern_t *sheen = cairo_pattern_create_linear(0, y0, 0, y0 + H * 0.62);
+    cairo_pattern_add_color_stop_rgba(sheen, 0.00, 1, 1, 1, 0.28);
+    cairo_pattern_add_color_stop_rgba(sheen, 0.45, 1, 1, 1, 0.07);
+    cairo_pattern_add_color_stop_rgba(sheen, 1.00, 1, 1, 1, 0.0);
+    cairo_rectangle(cr, x0, y0, W, H * 0.62);
+    cairo_set_source(cr, sheen);
+    cairo_fill(cr);
+    cairo_pattern_destroy(sheen);
+
+    /* bottom depth shade */
+    cairo_pattern_t *shade = cairo_pattern_create_linear(0, y0 + H * 0.42, 0, y0 + H);
+    cairo_pattern_add_color_stop_rgba(shade, 0.00, 0, 0, 0, 0.0);
+    cairo_pattern_add_color_stop_rgba(shade, 1.00, 0.015, 0.02, 0.04, 0.36);
+    cairo_rectangle(cr, x0, y0 + H * 0.42, W, H * 0.58);
+    cairo_set_source(cr, shade);
+    cairo_fill(cr);
+    cairo_pattern_destroy(shade);
+
+    /* horizontal specular band near the top edge */
+    cairo_pattern_t *band = cairo_pattern_create_linear(x0, 0, x0 + W, 0);
+    cairo_pattern_add_color_stop_rgba(band, 0.0, 1, 1, 1, 0.0);
+    cairo_pattern_add_color_stop_rgba(band, 0.5, 1, 1, 1, 0.08);
+    cairo_pattern_add_color_stop_rgba(band, 1.0, 1, 1, 1, 0.0);
+    cairo_rectangle(cr, x0, y0 + 1.0, W, H * 0.30);
+    cairo_set_source(cr, band);
+    cairo_fill(cr);
+    cairo_pattern_destroy(band);
+    cairo_restore(cr);
+
+    /* rim border (anti-aliased) */
+    cairo_pattern_t *rim = cairo_pattern_create_linear(0, y0, 0, y0 + H);
+    cairo_pattern_add_color_stop_rgba(rim, 0.00, 1, 1, 1, 0.62);
+    cairo_pattern_add_color_stop_rgba(rim, 0.45, 1, 1, 1, 0.26);
+    cairo_pattern_add_color_stop_rgba(rim, 1.00, 1, 1, 1, 0.16);
+    rr(cr, x0 + 0.7, y0 + 0.7, W - 1.4, H - 1.4, R - 0.7);
+    cairo_set_line_width(cr, 1.25);
+    cairo_set_source(cr, rim);
+    cairo_stroke(cr);
+    cairo_pattern_destroy(rim);
+
+    /* crisp inner top highlight */
+    cairo_save(cr);
+    rr(cr, x0, y0, W, H, R);
+    cairo_clip(cr);
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.20);
+    cairo_move_to(cr, x0 + R, y0 + 2.2);
+    cairo_line_to(cr, x0 + W - R, y0 + 2.2);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+
+    /* dark inner bottom rim */
+    cairo_save(cr);
+    rr(cr, x0, y0, W, H, R);
+    cairo_clip(cr);
+    cairo_set_source_rgba(cr, 0.0, 0.0, 0.02, 0.35);
+    rr(cr, x0 + 1.2, y0 + H - 2.4, W - 2.4, 2.4, 1.2);
+    cairo_fill(cr);
+    cairo_restore(cr);
+
+    cairo_destroy(cr);
+    if (g.shelf_surf)
+        cairo_surface_destroy(g.shelf_surf);
+    g.shelf_surf = s;
+    g.shelf_surf_w = W;
+    g.shelf_surf_h = H;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shape masks                                                        */
+/* ------------------------------------------------------------------ */
+
+static void fill_round_rect_mask(int x, int y, int w, int h, int r)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    if (r <= 0) {
+        XFillRectangle(g.dpy, g.mask, g.mask_gc, x, y, (unsigned)w, (unsigned)h);
+        return;
+    }
+    XFillRectangle(g.dpy, g.mask, g.mask_gc, x + r, y, (unsigned)(w - 2 * r), (unsigned)h);
+    XFillRectangle(g.dpy, g.mask, g.mask_gc, x, y + r, (unsigned)w, (unsigned)(h - 2 * r));
+    XFillArc(g.dpy, g.mask, g.mask_gc, x, y, (unsigned)(2 * r), (unsigned)(2 * r), 0, 360 * 64);
+    XFillArc(g.dpy, g.mask, g.mask_gc, x + w - 2 * r, y, (unsigned)(2 * r), (unsigned)(2 * r), 0, 360 * 64);
+    XFillArc(g.dpy, g.mask, g.mask_gc, x, y + h - 2 * r, (unsigned)(2 * r), (unsigned)(2 * r), 0, 360 * 64);
+    XFillArc(g.dpy, g.mask, g.mask_gc, x + w - 2 * r, y + h - 2 * r, (unsigned)(2 * r), (unsigned)(2 * r), 0, 360 * 64);
+}
+
+static void build_shelf_mask(void)
+{
+    XSetForeground(g.dpy, g.mask_gc, 0);
+    XFillRectangle(g.dpy, g.mask, g.mask_gc, 0, 0, (unsigned)g.win_w, (unsigned)g.win_h);
+    XSetForeground(g.dpy, g.mask_gc, 1);
+
+    double sx = (g.sw - g.shelf_w) * 0.5;
+    int x = (int)floor(sx);
+    int w = (int)ceil(g.shelf_w);
+    int y = g.shelf_y;
+    int h = g.cfg.shelf_height;
+    if (x < 0) { w += x; x = 0; }
+    if (x + w > g.win_w) w = g.win_w - x;
+    if (y < 0) { h += y; y = 0; }
+    if (y + h > g.win_h) h = g.win_h - y;
+    if (w <= 0 || h <= 0)
+        return;
+    int r = (int)lround(shelf_radius());
+    fill_round_rect_mask(x, y, w, h, r);
+}
+
+/* hover_bounding = 1 expands the visible shape to the whole window and keeps
+ * only the shelf region in the input shape.  0 clips the window to the plain
+ * rectangular box around the shelf: the box includes a 2 px transparent
+ * anti-aliasing margin, so its outer edge never shows shape stair-stepping.
+ * The window background pixmap is the back buffer, which means areas newly
+ * exposed by a shape change are filled from the freshly rendered frame rather
+ * than flashing black. */
+void render_apply_shape(int hover_bounding)
+{
+    build_shelf_mask();
+    XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
+    if (hover_bounding) {
+        XRectangle full = {0, 0, (unsigned short)g.win_w, (unsigned short)g.win_h};
+        XShapeCombineRectangles(g.dpy, g.win, ShapeBounding, 0, 0, &full, 1, ShapeSet, Unsorted);
+    } else {
+        int bx, by, bw, bh;
+        compute_box(g.shelf_w, &bx, &by, &bw, &bh);
+        if (bx < 0) { bw += bx; bx = 0; }
+        if (by < 0) { bh += by; by = 0; }
+        if (bx + bw > g.win_w) bw = g.win_w - bx;
+        if (by + bh > g.win_h) bh = g.win_h - by;
+        if (bw < 1) bw = 1;
+        if (bh < 1) bh = 1;
+        XRectangle box = {(short)bx, (short)by, (unsigned short)bw, (unsigned short)bh};
+        XShapeCombineRectangles(g.dpy, g.win, ShapeBounding, 0, 0, &box, 1, ShapeSet, Unsorted);
+    }
+}
+
+void render_update_input_shape(void)
+{
+    build_shelf_mask();
+    XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
+}
+
+/* Cache the last idle bounding box so unchanged frames do not poke the X
+ * server's shape machinery (and never trigger needless expose work). */
+static int s_idle_box_valid;
+static int s_idle_bx, s_idle_by, s_idle_bw, s_idle_bh;
+
+static void idle_box_now(int *bx, int *by, int *bw, int *bh)
+{
+    compute_box(g.shelf_w, bx, by, bw, bh);
+    if (*bx < 0) { *bw += *bx; *bx = 0; }
+    if (*by < 0) { *bh += *by; *by = 0; }
+    if (*bx + *bw > g.win_w) *bw = g.win_w - *bx;
+    if (*by + *bh > g.win_h) *bh = g.win_h - *by;
+}
+
+static void mark_idle_box_current(void)
+{
+    idle_box_now(&s_idle_bx, &s_idle_by, &s_idle_bw, &s_idle_bh);
+    s_idle_box_valid = 1;
+}
+
+static void apply_idle_shape_cached(void)
+{
+    int bx, by, bw, bh;
+    idle_box_now(&bx, &by, &bw, &bh);
+    if (s_idle_box_valid && bx == s_idle_bx && by == s_idle_by &&
+        bw == s_idle_bw && bh == s_idle_bh)
+        return;
+    render_apply_shape(0);
+    s_idle_bx = bx;
+    s_idle_by = by;
+    s_idle_bw = bw;
+    s_idle_bh = bh;
+    s_idle_box_valid = 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Targets, hit testing and hover state                               */
+/* ------------------------------------------------------------------ */
+
+void render_compute_targets(void)
+{
+    double base = g.cfg.icon_size, gap = g.cfg.gap, pad = g.cfg.pad;
+    RightKind kinds[MAX_RIGHT_ITEMS];
+    double widths[MAX_RIGHT_ITEMS];
+    double right_total = 0;
+    build_right_layout(kinds, widths, NULL, &right_total);
+
+    int n = g.napps;
+    double bw = 2.0 * pad + n * (base + gap) + right_total;
+    double base_sx = (g.sw - bw) * 0.5;
+
+    if (!g.hover_active || n == 0) {
+        g.shelf_tw = bw;
+        for (int i = 0; i < n; i++) {
+            App *a = g.apps[i];
+            a->tsize = base;
+            a->tcx = base_sx + pad + i * (base + gap) + base * 0.5;
+        }
+        clamp_shelf_values();
+        return;
+    }
+
+    double centers[256];
+    double sizes[256];
+    if (n > 256)
+        n = 256;
+    for (int i = 0; i < n; i++) {
+        sizes[i] = base;
+        centers[i] = base_sx + pad + i * (base + gap) + base * 0.5;
+    }
+
+    double R = g.cfg.bump_radius * (base + gap);
+    double amp = g.cfg.max_scale - 1.0;
+    double total = bw;
+    for (int iter = 0; iter < 6; iter++) {
+        for (int i = 0; i < n; i++) {
+            double u = fabs(g.hover_x - centers[i]) / R;
+            double bump = 0.0;
+            if (u < 1.0) {
+                double c = cos(u * M_PI * 0.5);
+                bump = c * c;
+            }
+            sizes[i] = base * (1.0 + amp * bump);
+        }
+        total = 2.0 * pad + n * gap + right_total;
+        for (int i = 0; i < n; i++)
+            total += sizes[i];
+        double pen = (g.sw - total) * 0.5 + pad;
+        for (int i = 0; i < n; i++) {
+            centers[i] = pen + sizes[i] * 0.5;
+            pen += sizes[i] + gap;
+        }
+    }
+
+    g.shelf_tw = total;
+    for (int i = 0; i < n; i++) {
+        g.apps[i]->tsize = sizes[i];
+        g.apps[i]->tcx = centers[i];
+    }
+    clamp_shelf_values();
+}
+
+/* Hover item based on the *target* layout, so tooltips update immediately. */
+static void hover_from_targets(void)
+{
+    int app = -1;
+    double best = 1e9;
+    for (int i = 0; i < g.napps; i++) {
+        App *a = g.apps[i];
+        double half = a->tsize * 0.5 + g.cfg.gap * 0.30;
+        double dx = fabs(g.hover_x - a->tcx);
+        if (dx <= half && dx < best) {
+            best = dx;
+            app = i;
+        }
+    }
+    int ri = -1;
+    if (app < 0) {
+        RightKind kinds[MAX_RIGHT_ITEMS];
+        double widths[MAX_RIGHT_ITEMS];
+        double total = 0;
+        int n = build_right_layout(kinds, widths, NULL, &total);
+        double sx = (g.sw - g.shelf_tw) * 0.5;
+        double x = sx + g.shelf_tw - g.cfg.pad - total;
+        for (int i = 0; i < n; i++) {
+            if ((kinds[i] == RIGHT_TRASH || kinds[i] == RIGHT_VOLUME || kinds[i] == RIGHT_CLOCK) &&
+                g.hover_x >= x - 3 && g.hover_x <= x + widths[i] + 3) {
+                ri = i;
+                break;
+            }
+            x += widths[i] + g.cfg.gap;
+        }
+        /* If the shelf is still expanding, the cursor can temporarily sit outside
+         * the target layout. Fall back to the right cluster's current geometry. */
+        if (ri < 0 && total > 0) {
+            double cur_sx = (g.sw - g.shelf_w) * 0.5;
+            double cur_x = cur_sx + g.shelf_w - g.cfg.pad - total;
+            for (int i = 0; i < n; i++) {
+                if ((kinds[i] == RIGHT_TRASH || kinds[i] == RIGHT_VOLUME || kinds[i] == RIGHT_CLOCK) &&
+                    g.hover_x >= cur_x - 3 && g.hover_x <= cur_x + widths[i] + 3) {
+                    ri = i;
+                    break;
+                }
+                cur_x += widths[i] + g.cfg.gap;
+            }
+        }
+    }
+    g.hover_app = app;
+    g.hover_ri = ri;
+}
+
+void render_update_hover_target(void)
+{
+    hover_from_targets();
+}
+
+int hit_test_app(double x, double y)
+{
+    (void)y;
+    int best = -1;
+    double best_d = 1e9;
+    for (int i = 0; i < g.napps; i++) {
+        App *a = g.apps[i];
+        double half = a->size * 0.5 + g.cfg.gap * 0.32;
+        double dx = fabs(x - a->cx);
+        if (dx <= half && dx < best_d) {
+            best_d = dx;
+            best = i;
+        }
+    }
+    return best;
+}
+
+int hit_test_right(double x, double y)
+{
+    if (y < g.shelf_y - 4 || y > g.shelf_y + g.cfg.shelf_height + 4)
+        return -1;
+    for (int i = 0; i < g.nritems; i++) {
+        RightItem *it = &g.ritems[i];
+        if (it->kind == RIGHT_TRASH || it->kind == RIGHT_VOLUME || it->kind == RIGHT_CLOCK) {
+            if (x >= it->x - 4 && x <= it->x + it->w + 4)
+                return i;
+        }
+    }
+    return -1;
+}
+
+static double icon_bottom_offset(void)
+{
+    double b = g.cfg.icon_size * 0.26;
+    if (b < 10.5) b = 10.5;
+    if (b > 17.0) b = 17.0;
+    return b;
+}
+
+static double base_icon_baseline(void)
+{
+    return g.shelf_y + g.cfg.shelf_height - icon_bottom_offset();
+}
+
+static double dot_center_y(void)
+{
+    return g.shelf_y + g.cfg.shelf_height - icon_bottom_offset() * 0.60;
+}
+
+static double app_bottom_for(const App *a, double size, double bounce)
+{
+    (void)a;
+    double lift = (size - g.cfg.icon_size) * 0.32;
+    return base_icon_baseline() - lift - bounce;
+}
+
+double app_icon_bottom(const App *a)
+{
+    return app_bottom_for(a, a->size, a->bounce);
+}
+
+double app_icon_top(const App *a)
+{
+    return app_bottom_for(a, a->size, a->bounce) - a->size;
+}
+
+/* ------------------------------------------------------------------ */
+/* Right cluster icons                                                */
+/* ------------------------------------------------------------------ */
+
+static void volume_tooltip_text(char *buf, size_t n)
+{
+    if (!g.vol_known)
+        snprintf(buf, n, "Volume");
+    else if (g.vol_muted)
+        snprintf(buf, n, "Volume (muted)");
+    else
+        snprintf(buf, n, "Volume %d%%", g.vol_percent);
+}
+
+static void draw_volume_glyph(cairo_t *cr, double cx, double cy, double size,
+                              int muted, int percent, int known, double alpha)
+{
+    double sc = size / 24.0;
+    cairo_save(cr);
+    cairo_translate(cr, cx, cy);
+    cairo_scale(cr, sc, sc);
+
+    cairo_set_source_rgba(cr, 0.97, 0.98, 1.0, 0.95 * alpha);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+
+    /* speaker body */
+    cairo_move_to(cr, -10.2, -3.2);
+    cairo_line_to(cr, -6.0, -3.2);
+    cairo_line_to(cr, -1.2, -7.6);
+    cairo_line_to(cr, -1.2, 7.6);
+    cairo_line_to(cr, -6.0, 3.2);
+    cairo_line_to(cr, -10.2, 3.2);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+
+    if (muted) {
+        cairo_set_source_rgba(cr, 0.98, 0.55, 0.55, 0.95 * alpha);
+        cairo_set_line_width(cr, 2.1);
+        cairo_move_to(cr, 2.6, -4.2);
+        cairo_line_to(cr, 9.8, 4.2);
+        cairo_move_to(cr, 9.8, -4.2);
+        cairo_line_to(cr, 2.6, 4.2);
+        cairo_stroke(cr);
+    } else {
+        cairo_set_line_width(cr, 2.0);
+        cairo_arc(cr, 0.5, 0, 5.6, -M_PI * 0.25, M_PI * 0.25);
+        cairo_stroke(cr);
+        if (!known || percent >= 35) {
+            cairo_arc(cr, 0.5, 0, 10.0, -M_PI * 0.25, M_PI * 0.25);
+            cairo_stroke(cr);
+        }
+    }
+    cairo_restore(cr);
+}
+
+static void render_clock_cache(int w)
+{
+    char key[160];
+    snprintf(key, sizeof(key), "%s|%s|%d", g.clock_time, g.clock_date, w);
+    if (g.clock_surf && strcmp(key, g.clock_cache_key) == 0)
+        return;
+    if (g.clock_surf) {
+        cairo_surface_destroy(g.clock_surf);
+        g.clock_surf = NULL;
+    }
+
+    int W = w + 14;
+    int H = 40;
+    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+    cairo_t *cr = cairo_create(s);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+    double time_px = w * 0.335;
+    if (time_px < 11.5) time_px = 11.5;
+    if (time_px > 16.0) time_px = 16.0;
+    double date_px = w * 0.20;
+    if (date_px < 7.4) date_px = 7.4;
+    if (date_px > 9.6) date_px = 9.6;
+
+    cairo_text_extents_t te;
+    set_font(cr, time_px, 1);
+    cairo_text_extents(cr, g.clock_time, &te);
+    cairo_move_to(cr, W * 0.5 - te.x_bearing - te.width * 0.5, 16.5);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.96);
+    cairo_show_text(cr, g.clock_time);
+    if (g.clock_date[0]) {
+        set_font(cr, date_px, 1);
+        cairo_text_extents(cr, g.clock_date, &te);
+        cairo_move_to(cr, W * 0.5 - te.x_bearing - te.width * 0.5, 28.5);
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.62);
+        cairo_show_text(cr, g.clock_date);
+    }
+    cairo_destroy(cr);
+
+    g.clock_surf = s;
+    g.clock_cache_w = W;
+    snprintf(g.clock_cache_key, sizeof(g.clock_cache_key), "%s", key);
+}
+
+static void draw_right_items(cairo_t *cr)
+{
+    for (int i = 0; i < g.nritems; i++) {
+        RightItem *it = &g.ritems[i];
+        int hovered = (g.hover_active && g.hover_ri == i);
+        double cx = it->x + it->w * 0.5;
+        double cy = g.shelf_y + g.cfg.shelf_height * 0.5 - 1.0;
+
+        if (it->kind == RIGHT_SEP) {
+            double x = floor(it->x) + 0.5;
+            double m = g.cfg.shelf_height * 0.24;
+            cairo_pattern_t *pat = cairo_pattern_create_linear(0, g.shelf_y + m, 0,
+                                                               g.shelf_y + g.cfg.shelf_height - m);
+            cairo_pattern_add_color_stop_rgba(pat, 0, 1, 1, 1, 0.06);
+            cairo_pattern_add_color_stop_rgba(pat, 0.5, 1, 1, 1, 0.34);
+            cairo_pattern_add_color_stop_rgba(pat, 1, 1, 1, 1, 0.06);
+            cairo_set_source(cr, pat);
+            cairo_set_line_width(cr, 1.1);
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+            cairo_move_to(cr, x, g.shelf_y + m);
+            cairo_line_to(cr, x, g.shelf_y + g.cfg.shelf_height - m);
+            cairo_stroke(cr);
+            cairo_pattern_destroy(pat);
+            continue;
+        }
+        if (it->kind == RIGHT_TRAY) {
+            /* A subtle dark tile behind each embedded tray icon.  Non-composited
+             * tray clients (nm-applet, Discord, ...) draw on opaque black
+             * windows; the tile turns those squares into deliberate-looking
+             * rounded buttons that blend with the glass shelf. */
+            double half = g.cfg.tray_size * 0.5 + 2.0;
+            double tcx = it->x + it->w * 0.5;
+            double tcy = g.shelf_y + g.cfg.shelf_height * 0.5;
+            cairo_pattern_t *tg = cairo_pattern_create_linear(0, tcy - half, 0, tcy + half);
+            cairo_pattern_add_color_stop_rgba(tg, 0, 0.085, 0.10, 0.14, 0.95);
+            cairo_pattern_add_color_stop_rgba(tg, 1, 0.025, 0.03, 0.048, 0.96);
+            rr(cr, tcx - half, tcy - half, half * 2.0, half * 2.0, half * 0.62);
+            cairo_set_source(cr, tg);
+            cairo_fill_preserve(cr);
+            cairo_pattern_destroy(tg);
+            cairo_set_source_rgba(cr, 1, 1, 1, 0.16);
+            cairo_set_line_width(cr, 1.0);
+            cairo_stroke(cr);
+            continue;
+        }
+
+        if (it->kind == RIGHT_TRASH) {
+            double icon_size = it->w * 0.98;
+            if (hovered) {
+                double hw = it->w + 6, hh = it->w + 2;
+                rr(cr, cx - hw * 0.5, cy - hh * 0.5, hw, hh, 10);
+                cairo_set_source_rgba(cr, 1, 1, 1, 0.115);
+                cairo_fill_preserve(cr);
+                cairo_set_source_rgba(cr, 1, 1, 1, 0.13);
+                cairo_set_line_width(cr, 1.0);
+                cairo_stroke(cr);
+                icon_size *= 1.07;
+            }
+            double px = cx - icon_size * 0.5, py = cy - icon_size * 0.5;
+            cairo_save(cr);
+            cairo_translate(cr, px, py);
+            cairo_scale(cr, icon_size / g.icon_px, icon_size / g.icon_px);
+            cairo_set_source_surface(cr, g.ico_trash, 0, 0);
+            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+            cairo_paint(cr);
+            cairo_restore(cr);
+        } else if (it->kind == RIGHT_VOLUME) {
+            double vsize = fmin(24.0, g.cfg.icon_size * 0.56);
+            if (vsize < 16.0) vsize = 16.0;
+            if (hovered) {
+                double hh = vsize + 14.0;
+                rr(cr, cx - it->w * 0.5 - 4, cy - hh * 0.5, it->w + 8, hh, 9);
+                cairo_set_source_rgba(cr, 1, 1, 1, 0.115);
+                cairo_fill_preserve(cr);
+                cairo_set_source_rgba(cr, 1, 1, 1, 0.13);
+                cairo_set_line_width(cr, 1.0);
+                cairo_stroke(cr);
+            }
+            draw_volume_glyph(cr, cx, cy, vsize, g.vol_muted, g.vol_percent, g.vol_known, 1.0);
+        } else if (it->kind == RIGHT_CLOCK) {
+            if (hovered) {
+                double hh = g.cfg.shelf_height * 0.66;
+                rr(cr, cx - it->w * 0.5 - 2, cy - hh * 0.5, it->w + 4, hh, 9);
+                cairo_set_source_rgba(cr, 1, 1, 1, 0.085);
+                cairo_fill(cr);
+            }
+            render_clock_cache((int)ceil(it->w));
+            if (g.clock_surf) {
+                cairo_set_source_surface(cr, g.clock_surf,
+                                         cx - g.clock_cache_w * 0.5,
+                                         g.shelf_y + g.cfg.shelf_height * 0.5 - 19.0);
+                cairo_paint(cr);
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Tooltip                                                            */
+/* ------------------------------------------------------------------ */
+
+static void render_tip_cache(void)
+{
+    if (g.tip_surf && strcmp(g.tip_cache_name, g.tip_name) == 0)
+        return;
+    if (g.tip_surf) {
+        cairo_surface_destroy(g.tip_surf);
+        g.tip_surf = NULL;
+    }
+    if (!g.tip_name[0])
+        return;
+
+    double tip_px = g.cfg.icon_size * 0.30;
+    if (tip_px < 10.0) tip_px = 10.0;
+    if (tip_px > 13.0) tip_px = 13.0;
+
+    /* Measure the label on a scratch surface. */
+    cairo_surface_t *scratch = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4, 4);
+    cairo_t *mcr = cairo_create(scratch);
+    set_font(mcr, tip_px, 1);
+    cairo_text_extents_t te;
+    cairo_text_extents(mcr, g.tip_name, &te);
+    cairo_destroy(mcr);
+    cairo_surface_destroy(scratch);
+
+    double pad_x = fmax(9.0, tip_px * 0.85);
+    double pill_w = ceil(te.width + pad_x * 2.0);
+    double pill_h = ceil(tip_px + 12.0);
+    int W = (int)pill_w + 8;
+    int H = (int)pill_h + 8;
+    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+    cairo_t *cr = cairo_create(s);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+    double px = 4.0, py = 2.0;
+    rr(cr, px - 1.5, py - 1.0, pill_w + 3.0, pill_h + 3.5, pill_h * 0.46);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
+    cairo_fill(cr);
+    rr(cr, px, py, pill_w, pill_h, pill_h * 0.42);
+    cairo_set_source_rgba(cr, 0.075, 0.085, 0.115, 0.90);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.19);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    set_font(cr, tip_px, 1);
+    cairo_move_to(cr, px + pill_w * 0.5 - te.x_bearing - te.width * 0.5,
+                  py + pill_h * 0.5 - te.y_bearing - te.height * 0.5);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.97);
+    cairo_show_text(cr, g.tip_name);
+    cairo_destroy(cr);
+
+    g.tip_surf = s;
+    g.tip_cache_w = W;
+    g.tip_cache_h = H;
+    snprintf(g.tip_cache_name, sizeof(g.tip_cache_name), "%s", g.tip_name);
+}
+
+static void draw_tooltip(cairo_t *cr)
+{
+    if (g.tip_alpha <= 0.012 || !g.tip_name[0])
+        return;
+    render_tip_cache();
+    if (!g.tip_surf)
+        return;
+
+    double W = g.tip_cache_w, H = g.tip_cache_h;
+    double pill_h = H - 8.0;
+    double x = g.tip_cx - W * 0.5;
+    if (x + 4.0 < 2.0)
+        x = -2.0;
+    if (x + W - 4.0 > g.sw - 2.0)
+        x = g.sw - 2.0 - (W - 4.0);
+    double y = g.tip_bottom - pill_h - 2.0;
+    if (y < 0.0)
+        y = 0.0;
+    double maxy = g.shelf_y - pill_h - 2.0;
+    if (y > maxy)
+        y = maxy;
+
+    cairo_set_source_surface(cr, g.tip_surf, x, y);
+    cairo_paint_with_alpha(cr, g.tip_alpha);
+}
+
+/* ------------------------------------------------------------------ */
+/* Frame rendering                                                    */
+/* ------------------------------------------------------------------ */
+
+static void copy_to_window(void)
+{
+    XCopyArea(g.dpy, g.back, g.win, g.gc, 0, 0, (unsigned)g.win_w, (unsigned)g.win_h, 0, 0);
+}
+
+static void ensure_idle_bg(void)
+{
+    if (!g.idle_bg || fabs(g.idle_bg_shelf_w - g.shelf_tw) > 0.4)
+        backdrop_capture_idle();
+}
+
+void render_frame(double now)
+{
+    (void)now;
+    if (!g.back_surf)
+        return;
+
+    cairo_t *cr = cairo_create(g.back_surf);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    int hover_bg_used = (s_render_hover && g.hover_bg);
+    /* While the auto-hide slide is in progress the backdrop capture is kept
+     * fixed to the screen (the window moves, not the world behind it). */
+    int slide = (g.cfg.auto_hide && g.hide_pos > 0.0)
+                    ? (int)lround(g.hide_pos) : 0;
+    if (hover_bg_used) {
+        /* While hovering (or while the overlay collapses), replay the live
+         * screen capture taken at hover-enter time so lifted icons, the
+         * tooltip and the anti-aliased shelf corners sit seamlessly over
+         * whatever is behind the dock. */
+        if (slide != 0) {
+            cairo_set_source_rgb(cr, 0.09, 0.11, 0.15);
+            cairo_paint(cr);
+        }
+        cairo_set_source_surface(cr, g.hover_bg, 0, -slide);
+        cairo_paint(cr);
+    } else {
+        cairo_set_source_rgb(cr, 0.09, 0.11, 0.15);
+        cairo_paint(cr);
+    }
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+    /* Restore the real background slice behind the shelf.  This is what the
+     * transparent margin of the anti-aliased glass surface blends into.
+     * A clean full-window capture already contains that screen content at the
+     * right position, so don't paste the resting slice over it while sliding. */
+    if (g.idle_bg && !(hover_bg_used && g.hover_bg_clean && slide != 0)) {
+        cairo_set_source_surface(cr, g.idle_bg, g.idle_bg_x, g.idle_bg_y);
+        cairo_rectangle(cr, g.idle_bg_x, g.idle_bg_y, g.idle_bg_w, g.idle_bg_h);
+        cairo_fill(cr);
+    }
+
+    if (!g.shelf_surf || fabs(g.shelf_surf_w - g.shelf_w) > 0.05)
+        render_build_shelf();
+    if (g.shelf_surf) {
+        double raw_x = (g.sw - g.shelf_w) * 0.5 - SHELF_AA_MARGIN;
+        double raw_y = g.shelf_y - SHELF_AA_MARGIN;
+        cairo_set_source_surface(cr, g.shelf_surf, floor(raw_x), floor(raw_y));
+        cairo_paint(cr);
+    }
+
+    /* application icons */
+    double dot_d = g.cfg.dot_size;
+    double dot_y = dot_center_y();
+    for (int i = 0; i < g.napps; i++) {
+        App *a = g.apps[i];
+        double size = a->size;
+        if (size < 1.0 || !a->icon)
+            continue;
+        double bottom = app_bottom_for(a, size, a->bounce);
+        double x = a->cx - size * 0.5;
+        double y = bottom - size;
+
+        cairo_save(cr);
+        cairo_translate(cr, x, y);
+        cairo_scale(cr, size / g.icon_px, size / g.icon_px);
+        cairo_set_source_surface(cr, a->icon, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+        cairo_paint(cr);
+        cairo_restore(cr);
+
+        double mix = a->dot_mix;
+        if (mix > 0.008) {
+            double act = a->active_mix;
+            double alpha = mix * (0.50 + 0.45 * act);
+            double r = dot_d * 0.5 * (1.0 + 0.12 * act);
+            cairo_arc(cr, a->cx, dot_y, r, 0, 2 * M_PI);
+            cairo_set_source_rgba(cr, 1, 1, 1, alpha);
+            cairo_fill(cr);
+        }
+    }
+
+    draw_right_items(cr);
+    draw_tooltip(cr);
+
+    cairo_destroy(cr);
+    cairo_surface_flush(g.back_surf);
+}
+
+static void present_frame(int want_hover, double now)
+{
+    layout_update_right_items();
+    tray_sync_positions();
+
+    if (want_hover) {
+        s_render_hover = 1;
+        render_frame(now);
+        if (!g.shape_hover) {
+            /* First frame of hover: the back buffer already holds the real
+             * backdrop for the whole overlay, and it is also the window's
+             * background pixmap, so the newly exposed area never flashes. */
+            render_apply_shape(1);
+            s_idle_box_valid = 0;
+            g.shape_hover = 1;
+        } else {
+            /* Bounding shape stays full-window; only the input region follows
+             * the animated shelf width. */
+            render_update_input_shape();
+        }
+        copy_to_window();
+    } else if (g.shape_hover) {
+        if (g.cfg.auto_hide && g.hide_target > 0.5) {
+            /* The dock is sliding away: trim to the shelf box first and render
+             * a clean idle frame, so no stale hover backdrop can ghost over
+             * the window while the shelf slides down. */
+            render_apply_shape(0);
+            mark_idle_box_current();
+            g.shape_hover = 0;
+            ensure_idle_bg();
+            s_render_hover = 0;
+            render_frame(now);
+            copy_to_window();
+        } else {
+            /* Pointer left while the magnets were still settling: keep showing
+             * the live captured backdrop while the shape shrinks, then trim. */
+            s_render_hover = 1;
+            render_frame(now);
+            copy_to_window();
+            render_apply_shape(0);
+            mark_idle_box_current();
+            g.shape_hover = 0;
+        }
+    } else {
+        s_render_hover = 0;
+        render_frame(now);
+        apply_idle_shape_cached();
+        copy_to_window();
+    }
+
+    /* Slide the whole shaped window for auto-hide / reveal.  Moving the window
+     * moves its cached content as one unit, so there is no per-frame shape
+     * clipping or redraw flicker. */
+    static int last_move_off = -99999;
+    int off = (int)lround(g.hide_pos);
+    if (off != last_move_off) {
+        XMoveWindow(g.dpy, g.win, g.win_x, g.win_y + off);
+        last_move_off = off;
+    }
+    XFlush(g.dpy);
+}
+
+/* ------------------------------------------------------------------ */
+/* Animation tick                                                     */
+/* ------------------------------------------------------------------ */
+
+static double bounce_at(double t)
+{
+    if (t < 0.0 || t > 0.95)
+        return 0.0;
+    /* Two decaying hops, like the classic Dock launch bounce. */
+    double p = t / 0.95;
+    double env = (1.0 - p);
+    env *= env;
+    double amp = g.cfg.icon_size * 0.36;
+    if (amp < 12.0) amp = 12.0;
+    return amp * fabs(sin(t * M_PI * 2.0 / 0.38)) * env;
+}
+
+void render_tick(double now)
+{
+    if (!g.animating)
+        return;
+    double dt = now - g.last_tick;
+    if (dt <= 0.0001)
+        dt = 1.0 / 60.0;
+    if (dt > 0.033)
+        dt = 0.033;
+    g.last_tick = now;
+
+    render_compute_targets();
+    if (!g.hover_active && !g.shape_hover)
+        ensure_idle_bg();
+
+    const double K = g.cfg.stiffness;
+    const double D = g.cfg.damping;
+    for (int i = 0; i < g.napps; i++) {
+        App *a = g.apps[i];
+        a->vsize += (K * (a->tsize - a->size) - D * a->vsize) * dt;
+        a->size += a->vsize * dt;
+        if (a->size < 1.0) { a->size = 1.0; a->vsize = 0.0; }
+        a->vcx += (K * (a->tcx - a->cx) - D * a->vcx) * dt;
+        a->cx += a->vcx * dt;
+
+        if (a->launch_start >= 0.0) {
+            double t = now - a->launch_start;
+            if (t >= 0.95) {
+                a->launch_start = -1.0;
+                a->bounce = 0.0;
+            } else {
+                a->bounce = bounce_at(t);
+            }
+        }
+
+        double kdot = 1.0 - exp(-dt * 16.0);
+        a->dot_mix += ((double)a->target_running - a->dot_mix) * kdot;
+        a->active_mix += ((double)a->target_active - a->active_mix) * kdot;
+    }
+
+    g.shelf_v += (K * (g.shelf_tw - g.shelf_w) - D * g.shelf_v) * dt;
+    g.shelf_w += g.shelf_v * dt;
+    clamp_shelf_values();
+
+    /* Auto-hide slide (critically damped so it never overshoots off-screen). */
+    if (g.cfg.auto_hide) {
+        const double HK = 280.0, HD = 34.0;
+        double hide_goal = g.hide_target * g.hidden_offset;
+        g.hide_v += (HK * (hide_goal - g.hide_pos) - HD * g.hide_v) * dt;
+        g.hide_pos += g.hide_v * dt;
+        if (g.hide_pos < 0.0) {
+            g.hide_pos = 0.0;
+            if (g.hide_v < 0.0) g.hide_v = 0.0;
+        }
+        if (g.hide_pos > g.hidden_offset) {
+            g.hide_pos = g.hidden_offset;
+            if (g.hide_v > 0.0) g.hide_v = 0.0;
+        }
+    }
+
+    /* Hover target & tooltip */
+    int valid_tip = 0;
+    if (g.hover_active) {
+        hover_from_targets();
+        if (g.hover_app >= 0 && g.hover_app < g.napps) {
+            App *a = g.apps[g.hover_app];
+            snprintf(g.tip_name, sizeof(g.tip_name), "%.48s", a->name ? a->name : "");
+            g.tip_cx = a->tcx;
+            g.tip_bottom = app_bottom_for(a, a->tsize, a->bounce) - a->tsize - 6.0;
+            valid_tip = 1;
+        } else if (g.hover_ri >= 0) {
+            const RightItem *it = &g.ritems[g.hover_ri];
+            double cx = it->x + it->w * 0.5;
+            if (it->kind == RIGHT_TRASH) {
+                snprintf(g.tip_name, sizeof(g.tip_name), "Trash");
+                g.tip_cx = cx;
+                g.tip_bottom = g.shelf_y - 6.0;
+                valid_tip = 1;
+            } else if (it->kind == RIGHT_VOLUME) {
+                volume_tooltip_text(g.tip_name, sizeof(g.tip_name));
+                g.tip_cx = cx;
+                g.tip_bottom = g.shelf_y - 6.0;
+                valid_tip = 1;
+            } else if (it->kind == RIGHT_CLOCK) {
+                snprintf(g.tip_name, sizeof(g.tip_name), "%s",
+                         g.clock_tip[0] ? g.clock_tip : "Clock");
+                g.tip_cx = cx;
+                g.tip_bottom = g.shelf_y - 6.0;
+                valid_tip = 1;
+            }
+        }
+    }
+    double tip_target = valid_tip ? 1.0 : 0.0;
+    g.tip_alpha += (tip_target - g.tip_alpha) * (1.0 - exp(-dt * 20.0));
+
+    /* Settled? */
+    int settled = 1;
+    for (int i = 0; i < g.napps && settled; i++) {
+        App *a = g.apps[i];
+        if (fabs(a->tsize - a->size) > 0.015 || fabs(a->vsize) > 0.035 ||
+            fabs(a->tcx - a->cx) > 0.015 || fabs(a->vcx) > 0.035) {
+            settled = 0;
+        }
+        if (a->launch_start >= 0.0)
+            settled = 0;
+        if (fabs((double)a->target_running - a->dot_mix) > 0.004 ||
+            fabs((double)a->target_active - a->active_mix) > 0.004)
+            settled = 0;
+    }
+    if (fabs(g.shelf_tw - g.shelf_w) > 0.02 || fabs(g.shelf_v) > 0.04)
+        settled = 0;
+    if (fabs(g.tip_alpha - tip_target) > 0.006)
+        settled = 0;
+    if (g.cfg.auto_hide &&
+        (fabs(g.hide_target * g.hidden_offset - g.hide_pos) > 0.02 || fabs(g.hide_v) > 0.05))
+        settled = 0;
+
+    if (settled) {
+        for (int i = 0; i < g.napps; i++) {
+            App *a = g.apps[i];
+            a->size = a->tsize;
+            a->vsize = 0;
+            a->cx = a->tcx;
+            a->vcx = 0;
+            a->bounce = 0;
+            a->launch_start = -1.0;
+            a->dot_mix = a->target_running;
+            a->active_mix = a->target_active;
+        }
+        g.shelf_w = g.shelf_tw;
+        g.shelf_v = 0;
+        g.tip_alpha = tip_target;
+        if (g.cfg.auto_hide) {
+            g.hide_pos = g.hide_target * g.hidden_offset;
+            g.hide_v = 0.0;
+        }
+        g.animating = 0;
+    }
+
+    int want_hover;
+    if (g.hover_active) {
+        want_hover = 1;
+    } else if (g.shape_hover && !settled && g.hide_target < 0.5) {
+        want_hover = 1; /* keep the live backdrop visible while icons shrink */
+    } else {
+        want_hover = 0;
+    }
+
+    present_frame(want_hover, now);
+    /* Keep the pre-captured hover backdrop while the dock is still sliding
+     * in, so the first pointer contact can hover immediately. */
+    int reveal_in_progress = g.cfg.auto_hide && g.hide_target < 0.5 &&
+                             g.hide_pos > 0.01;
+    if (!g.shape_hover && !want_hover && !reveal_in_progress) {
+        backdrop_free_hover();
+    }
+    if (!g.shape_hover && !g.hover_active) {
+        /* After a collapse (or during an idle slide/width change) make sure
+         * the background slice used under the shelf corners is current. */
+        ensure_idle_bg();
+        if (settled && !g.hover_active)
+            malloc_trim(0);
+    }
+}
+
+void render_force_redraw(void)
+{
+    layout_update_right_items();
+    tray_sync_positions();
+    if (!g.shape_hover && !g.hover_active)
+        ensure_idle_bg();
+    s_render_hover = g.shape_hover;
+    render_frame(mono_now());
+    copy_to_window();
+    XFlush(g.dpy);
+}
+
+/*
+ * End hover immediately and snap icons, shelf width and tooltip back to their
+ * resting layout.  Used when an auto-hide starts so the shelf can slide away
+ * as a clean idle frame; the next tick trims the bounding shape.
+ */
+void render_snap_to_idle(void)
+{
+    g.hover_active = 0;
+    g.hover_app = -1;
+    g.hover_ri = -1;
+    g.hover_pending = 0;
+    g.tip_alpha = 0.0;
+    g.tip_name[0] = '\0';
+    render_compute_targets(); /* hover_active is 0, so targets are the base layout */
+    for (int i = 0; i < g.napps; i++) {
+        App *a = g.apps[i];
+        a->size = a->tsize;
+        a->vsize = 0.0;
+        a->cx = a->tcx;
+        a->vcx = 0.0;
+        a->bounce = 0.0;
+        a->launch_start = -1.0;
+    }
+    g.shelf_w = g.shelf_tw;
+    g.shelf_v = 0.0;
+}
+
+void cache_free(void)
+{
+    if (g.shelf_surf) { cairo_surface_destroy(g.shelf_surf); g.shelf_surf = NULL; }
+    if (g.idle_bg) { cairo_surface_destroy(g.idle_bg); g.idle_bg = NULL; }
+    backdrop_free_hover();
+    if (g.back_surf) { cairo_surface_destroy(g.back_surf); g.back_surf = NULL; }
+    if (g.ico_trash) { cairo_surface_destroy(g.ico_trash); g.ico_trash = NULL; }
+    if (g.ico_launcher) { cairo_surface_destroy(g.ico_launcher); g.ico_launcher = NULL; }
+    if (g.clock_surf) { cairo_surface_destroy(g.clock_surf); g.clock_surf = NULL; }
+    if (g.tip_surf) { cairo_surface_destroy(g.tip_surf); g.tip_surf = NULL; }
+}
