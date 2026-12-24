@@ -251,12 +251,17 @@ Rendering details worth knowing:
 - **Auto-hide that cannot ghost:** clicking an app/launcher/trash calls
   `render_snap_to_idle()`, snapping icons, shelf width and tooltip to rest,
   trimming the overlay shape immediately and rendering a clean idle frame
-  before the whole window slides away via `XMoveWindow`. A 127 px-tall shaped
-  window moves as one unit, so there is no per-frame shape clipping during the
-  slide. The bottom trigger is a tiny `InputOnly` window that is re-raised
-  above newly mapped windows while the dock is hidden; pointer queries on the
-  root prevent hiding while the cursor rests on the shelf or an embedded tray
-  icon. The whole auto-hide/reveal code path is skipped when `auto_hide=0`.
+  before the whole window slides away via `XMoveWindow`. During the slide the
+  shell carries a 24 px background-filled skirt above the shelf (captured while
+  the dock was hidden, drawn screen-aligned), so the rows exposed behind the
+  moving window contain clean background instead of leftover shelf corners
+  while the window underneath repaints. The skirt is trimmed back to the tight
+  shelf box once the dock is fully hidden. A 127 px-tall shaped window moves as
+  one unit, so there is no per-frame shape clipping during the slide. The
+  bottom trigger is a tiny `InputOnly` window that is re-raised above newly
+  mapped windows while the dock is hidden; pointer queries on the root prevent
+  hiding while the cursor rests on the shelf or an embedded tray icon. The
+  whole auto-hide/reveal code path is skipped when `auto_hide=0`.
 - Hover targets are solved iteratively: each icon's magnification is
   `cos²(u)` of its distance from the cursor, then icons are re-laid out and the
   shelf width grows by exactly the extra icon widths. Spring-integrated icon

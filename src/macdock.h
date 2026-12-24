@@ -25,7 +25,7 @@
 #include <stdint.h>
 #include <time.h>
 
-#define MACDOCK_VERSION "1.1.1"
+#define MACDOCK_VERSION "1.1.2"
 #define MAX_APP_WINDOWS 16
 #define MAX_TRAY_ICONS 8
 #define MAX_RIGHT_ITEMS 20
