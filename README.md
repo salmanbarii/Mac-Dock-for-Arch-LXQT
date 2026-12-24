@@ -224,12 +224,14 @@ still accepted in old config files for compatibility, but is no longer used.
 
 Rendering details worth knowing:
 
-- The dock window is a managed EWMH `_NET_WM_WINDOW_TYPE_DOCK` window with
-  **no strut**; it floats over the bottom of normal/maximized windows the way
-  the macOS Dock does. It starts at the bottom geometry explicitly (some WMs
-  would otherwise choose their own placement for a strut-less dock at a fresh
-  login) and is rendered with Cairo into an X11 pixmap back buffer that is also
-  installed as the window's background pixmap.
+- The dock window is an override-redirect, borderless floating window with
+  **no strut**; it still advertises `_NET_WM_WINDOW_TYPE_DOCK` and the usual
+  skip-taskbar/pager hints, but staying unmanaged lets MacDock raise itself
+  directly above fullscreen and always-on-top applications when it is shown or
+  when another window is mapped/activated. It is rendered with Cairo into an
+  X11 pixmap back buffer that is also installed as the window's background
+  pixmap. The bottom-edge trigger is a separate override-redirect `InputOnly`
+  strip, kept on top of newly mapped windows while the dock is hidden.
 - **Smooth corners without a compositor:** the glass shelf is drawn as an
   anti-aliased ARGB surface with a 2 px transparent margin. While the dock is
   unmapped (startup) or slid off-screen (auto-hide), `backdrop_capture_idle()`
@@ -300,10 +302,13 @@ Rendering details worth knowing:
   activate the dock instead of passing to a window below. Set `auto_hide=0` if
   you need that strip clickable.
 - Maximized windows fill the full screen behind the dock, so the dock overlays
-  the bottom of their content (like the macOS Dock). Truly fullscreen windows
-  may cover the dock. The shelf is click-through outside its rounded rect;
-  lifted icon tops above the shelf edge are visual only while the pointer
-  stays on the shelf.
+  the bottom of their content (like the macOS Dock). Because the dock is
+  override-redirect and explicitly raised, it also appears above fullscreen and
+  always-on-top windows (Discord, browsers, games, video players) when you move
+  the pointer to the bottom edge. Applications that grab the pointer/kernel
+  input exclusively can still intercept cursor movement before X11 sees it.
+  The shelf is click-through outside its rounded rect; lifted icon tops above
+  the shelf edge are visual only while the pointer stays on the shelf.
 - A panel conflict (another tray owner) is reported and MacDock exits rather
   than running with two trays. Stop `lxqt-panel` first or use `install.sh`.
 - Icons that only exist as SVG are shown with their PNG equivalent when one is

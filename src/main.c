@@ -508,6 +508,22 @@ static void trigger_raise(void)
         XRaiseWindow(g.dpy, g.trigger_win);
 }
 
+/* The dock is override-redirect so a window manager cannot keep it below a
+ * fullscreen or always-on-top application.  Raise it explicitly whenever it
+ * is (or is becoming) visible. */
+static void dock_raise(void)
+{
+    if (g.win)
+        XRaiseWindow(g.dpy, g.win);
+}
+
+static int dock_not_hidden(void)
+{
+    if (!g.cfg.auto_hide)
+        return 1;
+    return g.hide_target < 0.5 || g.hide_pos < g.hidden_offset - 0.5;
+}
+
 /* Is the pointer currently over the dock window (shelf or tray child) or the
  * bottom-edge trigger strip?  Queried on the root so it also sees embedded
  * tray children. */
@@ -527,6 +543,7 @@ static void request_show_now(void)
 {
     if (!g.cfg.auto_hide)
         return;
+    dock_raise();
     g.hide_deadline = 0.0;
     if (g.hide_target > 0.5) {
         /* Coming back from (nearly) hidden: before the window covers the dock
@@ -804,6 +821,8 @@ static void handle_event(XEvent *ev)
                 apps_sync_windows(&dummy);
                 if (g.hide_target > 0.5 || g.hide_pos > 0.01)
                     trigger_raise();
+                if (dock_not_hidden())
+                    dock_raise();
                 kick_animation();
             }
         }
@@ -823,20 +842,26 @@ static void handle_event(XEvent *ev)
     }
 
     case MapNotify:
-        /* New windows can cover the input-only bottom trigger strip; while
-         * the dock is hidden or sliding, keep the trigger on top. */
-        if (g.cfg.auto_hide && ev->xmap.window != g.win &&
-            ev->xmap.window != g.trigger_win &&
-            (g.hide_target > 0.5 || g.hide_pos > 0.01)) {
-            trigger_raise();
+        /* New windows can cover the input-only bottom trigger strip or stack
+         * above the dock.  Keep the trigger on top while hidden and re-raise
+         * the dock above newly mapped/fullscreen/always-on-top windows. */
+        if (ev->xmap.window != g.win && ev->xmap.window != g.trigger_win) {
+            if (g.cfg.auto_hide &&
+                (g.hide_target > 0.5 || g.hide_pos > 0.01))
+                trigger_raise();
+            if (dock_not_hidden())
+                dock_raise();
         }
         break;
 
     case ConfigureNotify:
         if (ev->xconfigure.event == g.root && ev->xconfigure.window != g.root &&
-            ev->xconfigure.window != g.win && ev->xconfigure.window != g.trigger_win &&
-            (g.hide_target > 0.5 || g.hide_pos > 0.01)) {
-            trigger_raise();
+            ev->xconfigure.window != g.win && ev->xconfigure.window != g.trigger_win) {
+            if (g.cfg.auto_hide &&
+                (g.hide_target > 0.5 || g.hide_pos > 0.01))
+                trigger_raise();
+            if (dock_not_hidden())
+                dock_raise();
         }
         break;
 
@@ -1034,23 +1059,25 @@ int main(int argc, char **argv)
 
     apps_init();
 
-    /* Window attributes: a managed EWMH dock, no decorations.  It has no
-     * strut, so maximized windows extend all the way to the bottom edge and
-     * the dock simply floats above them. */
+    /* Window attributes: an override-redirect, borderless floating dock with
+     * no strut.  Staying unmanaged lets us raise it directly above fullscreen
+     * and always-on-top applications (a managed dock can be kept underneath
+     * them by the window manager), while maximized windows still extend all
+     * the way to the bottom edge behind it. */
     XSetWindowAttributes attrs;
     memset(&attrs, 0, sizeof(attrs));
     attrs.background_pixel = 0;
     attrs.border_pixel = 0;
     attrs.colormap = g.cmap;
     attrs.cursor = g.cur_arrow;
-    attrs.override_redirect = False;
+    attrs.override_redirect = True;
     attrs.event_mask = ExposureMask | EnterWindowMask | LeaveWindowMask |
                        PointerMotionMask | ButtonPressMask | ButtonReleaseMask |
                        StructureNotifyMask;
     g.win = XCreateWindow(g.dpy, g.root, g.win_x, g.win_y, (unsigned)g.win_w,
                           (unsigned)g.win_h, 0, g.depth, InputOutput, g.visual,
                           CWBackPixel | CWBorderPixel | CWColormap | CWCursor |
-                              CWEventMask,
+                              CWEventMask | CWOverrideRedirect,
                           &attrs);
     create_x_resources();
     XSelectInput(g.dpy, g.root, PropertyChangeMask | SubstructureNotifyMask |
@@ -1070,12 +1097,11 @@ int main(int argc, char **argv)
     XCopyArea(g.dpy, g.back, g.win, g.gc, 0, 0, (unsigned)g.win_w,
               (unsigned)g.win_h, 0, 0);
     XMapRaised(g.dpy, g.win);
-    /* A managed dock without a strut has no WM-provided anchor, so some
-     * window managers (Openbox at a fresh login) may choose their own initial
-     * placement.  Ask for the bottom-of-screen geometry explicitly, let the
-     * WM finish mapping, then re-assert it once more. */
+    /* Override-redirect placement is exact, but re-assert the bottom-of-screen
+     * geometry after mapping as cheap insurance against WM startup races. */
     XSync(g.dpy, False);
     XMoveWindow(g.dpy, g.win, g.win_x, g.win_y);
+    XRaiseWindow(g.dpy, g.win);
     XFlush(g.dpy);
 
     tray_init();
