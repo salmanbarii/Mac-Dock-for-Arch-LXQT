@@ -1097,6 +1097,7 @@ int main(int argc, char **argv)
     XCopyArea(g.dpy, g.back, g.win, g.gc, 0, 0, (unsigned)g.win_w,
               (unsigned)g.win_h, 0, 0);
     XMapRaised(g.dpy, g.win);
+    g.window_mapped = 1;
     /* Override-redirect placement is exact, but re-assert the bottom-of-screen
      * geometry after mapping as cheap insurance against WM startup races. */
     XSync(g.dpy, False);

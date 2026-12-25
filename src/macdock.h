@@ -170,6 +170,7 @@ typedef struct Dock {
     /* geometry */
     int sw, sh;             /* screen size in pixels                        */
     int win_x, win_y, win_w, win_h;
+    int window_mapped;      /* dock window has been mapped at least once   */
     int reserve;            /* overlay height below the gap above the shelf */
     int shelf_y;            /* shelf top, relative to the window            */
     int icon_px;            /* cached icon surface edge                     */

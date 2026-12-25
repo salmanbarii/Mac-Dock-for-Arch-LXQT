@@ -292,6 +292,85 @@ static cairo_surface_t *fallback_background(int w, int h)
     return s;
 }
 
+static int dock_fully_hidden(void)
+{
+    return g.cfg.auto_hide && g.hide_pos >= g.hidden_offset - 0.75;
+}
+
+static int idle_bg_rect_for_width(double width, int *sx, int *sy, int *sw,
+                                  int *sh)
+{
+    int bx, by, bw, bh;
+    compute_box(width, &bx, &by, &bw, &bh);
+    /* Capture upward through the hide skirt and all the way to the bottom of
+     * the overlay window.  The extra rows are used (screen-aligned) as the
+     * background under the shelf while it slides down, and as the top skirt
+     * that prevents stale exposed shelf pixels during XMoveWindow. */
+    int x = bx, y = by - HIDE_SKIRT_PX, w = bw;
+    int h = (g.win_h - y > 0) ? (g.win_h - y) : 0;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g.win_w) w = g.win_w - x;
+    if (y + h > g.win_h) h = g.win_h - y;
+    if (w <= 0 || h <= 0)
+        return 0;
+    *sx = x;
+    *sy = y;
+    *sw = w;
+    *sh = h;
+    return 1;
+}
+
+static int idle_bg_covers(int x, int y, int w, int h)
+{
+    return g.idle_bg && g.idle_bg_x <= x && g.idle_bg_y <= y &&
+           g.idle_bg_x + g.idle_bg_w >= x + w &&
+           g.idle_bg_y + g.idle_bg_h >= y + h;
+}
+
+static int idle_rect_for_current_shelf(int *sx, int *sy, int *sw, int *sh)
+{
+    double W = g.shelf_tw;
+    if (W < 10.0)
+        W = g.shelf_w;
+    if (g.shelf_w > W)
+        W = g.shelf_w;
+    return idle_bg_rect_for_width(W, sx, sy, sw, sh);
+}
+
+/* Copy a rectangle of ARGB32 pixels between two image surfaces.  Source and
+ * destination rectangles are in surface-local coordinates. */
+static void blit_image_rect(cairo_surface_t *dst, int dx, int dy,
+                            cairo_surface_t *src, int sx, int sy, int w, int h)
+{
+    if (!dst || !src || w <= 0 || h <= 0)
+        return;
+    int dw = cairo_image_surface_get_width(dst);
+    int dh = cairo_image_surface_get_height(dst);
+    int sw = cairo_image_surface_get_width(src);
+    int sh = cairo_image_surface_get_height(src);
+    if (dx < 0) { w += dx; sx -= dx; dx = 0; }
+    if (dy < 0) { h += dy; sy -= dy; dy = 0; }
+    if (sx < 0) { w += sx; dx -= sx; sx = 0; }
+    if (sy < 0) { h += sy; dy -= sy; sy = 0; }
+    if (dx + w > dw) w = dw - dx;
+    if (dy + h > dh) h = dh - dy;
+    if (sx + w > sw) w = sw - sx;
+    if (sy + h > sh) h = sh - sy;
+    if (w <= 0 || h <= 0)
+        return;
+    cairo_surface_flush(src);
+    unsigned char *db = cairo_image_surface_get_data(dst);
+    unsigned char *sb = cairo_image_surface_get_data(src);
+    int ds = cairo_image_surface_get_stride(dst);
+    int ss = cairo_image_surface_get_stride(src);
+    size_t row = (size_t)w * 4;
+    for (int y = 0; y < h; y++)
+        memcpy(db + (size_t)(dy + y) * ds + (size_t)dx * 4,
+               sb + (size_t)(sy + y) * ss + (size_t)sx * 4, row);
+    cairo_surface_mark_dirty(dst);
+}
+
 /*
  * Capture a fresh slice of the real screen behind the shelf while the dock
  * does not cover it (startup before mapping, or while it is slid off-screen).
@@ -300,24 +379,8 @@ static cairo_surface_t *fallback_background(int w, int h)
  */
 void backdrop_capture_idle(void)
 {
-    double W = g.shelf_tw;
-    if (W < 10.0)
-        W = g.shelf_w;
-    if (g.shelf_w > W)
-        W = g.shelf_w; /* cover the old size too while shrinking */
-    int bx, by, bw, bh;
-    compute_box(W, &bx, &by, &bw, &bh);
-    /* Capture upward through the hide skirt and all the way to the bottom of
-     * the overlay window.  The extra rows are used (screen-aligned) as the
-     * background under the shelf while it slides down, and as the top skirt
-     * that prevents stale exposed shelf pixels during XMoveWindow. */
-    int sx = bx, sy = by - HIDE_SKIRT_PX, sw = bw;
-    int sh = (g.win_h - sy > 0) ? (g.win_h - sy) : 0;
-    if (sx < 0) { sw += sx; sx = 0; }
-    if (sy < 0) { sh += sy; sy = 0; }
-    if (sx + sw > g.win_w) sw = g.win_w - sx;
-    if (sy + sh > g.win_h) sh = g.win_h - sy;
-    if (sw <= 0 || sh <= 0)
+    int sx, sy, sw, sh;
+    if (!idle_rect_for_current_shelf(&sx, &sy, &sw, &sh))
         return;
 
     cairo_surface_t *cap = capture_root_rect(g.win_x + sx, g.win_y + sy, sw, sh);
@@ -331,6 +394,101 @@ void backdrop_capture_idle(void)
     g.idle_bg_y = sy;
     g.idle_bg_w = sw;
     g.idle_bg_h = sh;
+    g.idle_bg_shelf_w = g.shelf_tw;
+}
+
+/*
+ * Make sure the clean background slice covers the current shelf width without
+ * ever sampling the dock's own pixels.  The slice is only recaptured from the
+ * root while the dock is unmapped or fully off-screen.  While visible, growth
+ * is handled by extending the existing clean slice with the newly exposed
+ * side strips (taken from the live screen while idle, or from the clean hover
+ * capture while the hover overlay is up).  Shrinking keeps the wider slice:
+ * it is already clean and still covers the smaller shelf.
+ */
+static void ensure_idle_bg(void)
+{
+    int nx, ny, nw, nh;
+    if (!idle_rect_for_current_shelf(&nx, &ny, &nw, &nh))
+        return;
+    if (idle_bg_covers(nx, ny, nw, nh))
+        return;
+
+    if (!g.window_mapped || dock_fully_hidden() || !g.idle_bg) {
+        backdrop_capture_idle();
+        return;
+    }
+
+    /* Vertical geometry is fixed, so growth only adds left/right strips. */
+    int ox = g.idle_bg_x, oy = g.idle_bg_y;
+    int ow = g.idle_bg_w, oh = g.idle_bg_h;
+    if (oy != ny || oh != nh || nx > ox || nx + nw < ox + ow)
+        return; /* unexpected geometry change: wait for a clean recapture */
+
+    int left_w = ox - nx;
+    int right_w = (nx + nw) - (ox + ow);
+    if (left_w <= 0 && right_w <= 0)
+        return;
+
+    int at_rest_idle = g.hide_pos <= 0.01 && !g.shape_hover && !g.hover_active;
+    cairo_surface_t *hover_src = NULL;
+    if (!at_rest_idle) {
+        if (g.hover_bg && g.hover_bg_clean)
+            hover_src = g.hover_bg;
+        else if (g.hover_bg && (g.shape_hover || g.hover_active))
+            hover_src = g.hover_bg;
+        else
+            return;
+    }
+
+    cairo_surface_t *cap = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, nw, nh);
+    if (cairo_surface_status(cap) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(cap);
+        return;
+    }
+    /* Start from the existing clean pixels, then fill only new side strips. */
+    blit_image_rect(cap, ox - nx, oy - ny, g.idle_bg, 0, 0, ow, oh);
+
+    if (left_w > 0) {
+        if (at_rest_idle) {
+            cairo_surface_t *strip = capture_root_rect(g.win_x + nx, g.win_y + ny,
+                                                       left_w, nh);
+            if (!strip) { cairo_surface_destroy(cap); return; }
+            blit_image_rect(cap, 0, 0, strip, 0, 0, left_w, nh);
+            cairo_surface_destroy(strip);
+        } else {
+            /* hover_bg is a full-window capture in window coordinates. */
+            if (nx < 0 || ny < 0 || nx + left_w > g.win_w || ny + nh > g.win_h) {
+                cairo_surface_destroy(cap);
+                return;
+            }
+            blit_image_rect(cap, 0, 0, hover_src, nx, ny, left_w, nh);
+        }
+    }
+    if (right_w > 0) {
+        int dx = (ox + ow) - nx;
+        int sxw = ox + ow;
+        if (at_rest_idle) {
+            cairo_surface_t *strip = capture_root_rect(g.win_x + sxw, g.win_y + ny,
+                                                       right_w, nh);
+            if (!strip) { cairo_surface_destroy(cap); return; }
+            blit_image_rect(cap, dx, 0, strip, 0, 0, right_w, nh);
+            cairo_surface_destroy(strip);
+        } else {
+            if (sxw < 0 || ny < 0 || sxw + right_w > g.win_w || ny + nh > g.win_h) {
+                cairo_surface_destroy(cap);
+                return;
+            }
+            blit_image_rect(cap, dx, 0, hover_src, sxw, ny, right_w, nh);
+        }
+    }
+
+    cairo_surface_destroy(g.idle_bg);
+    g.idle_bg = cap;
+    g.idle_bg_x = nx;
+    g.idle_bg_y = ny;
+    g.idle_bg_w = nw;
+    g.idle_bg_h = nh;
     g.idle_bg_shelf_w = g.shelf_tw;
 }
 
@@ -1108,12 +1266,6 @@ static void draw_tooltip(cairo_t *cr)
 static void copy_to_window(void)
 {
     XCopyArea(g.dpy, g.back, g.win, g.gc, 0, 0, (unsigned)g.win_w, (unsigned)g.win_h, 0, 0);
-}
-
-static void ensure_idle_bg(void)
-{
-    if (!g.idle_bg || fabs(g.idle_bg_shelf_w - g.shelf_tw) > 0.4)
-        backdrop_capture_idle();
 }
 
 void render_frame(double now)
