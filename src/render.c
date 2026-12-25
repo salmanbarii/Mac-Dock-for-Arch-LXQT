@@ -1740,10 +1740,16 @@ void render_force_redraw(void)
 {
     layout_update_right_items();
     tray_sync_positions();
-    if (!g.shape_hover && !g.hover_active)
+    int hover = (g.shape_hover || g.hover_active) && g.hover_bg;
+    if (!hover)
         ensure_idle_bg();
-    s_render_hover = g.shape_hover;
+    s_render_hover = hover;
     render_frame(mono_now());
+    if (hover) {
+        apply_hover_shapes();
+        s_idle_box_valid = 0;
+        g.shape_hover = 1;
+    }
     copy_to_window();
     XFlush(g.dpy);
 }
