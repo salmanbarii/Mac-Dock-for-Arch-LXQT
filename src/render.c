@@ -1681,6 +1681,15 @@ void render_snap_to_idle(void)
     }
     g.shelf_w = g.shelf_tw;
     g.shelf_v = 0.0;
+    if (g.back_surf) {
+        ensure_idle_bg();
+        /* Trim the hover overlay shape and present a clean idle frame right
+         * away so the click/app-launch hide never shows a stale magnified
+         * backdrop or tooltip for a frame. */
+        present_frame(0, mono_now());
+        if (!g.shape_hover)
+            backdrop_free_hover();
+    }
 }
 
 void cache_free(void)
