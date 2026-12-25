@@ -835,9 +835,9 @@ static void hover_begin(double x)
     if (!g.hover_active) {
         /* While the idle shape only covers the small shelf box, everything
          * else in the dock window area is not drawn by us, so XGetImage
-         * returns the live screen behind it (maximized windows, etc.).
-         * If we're still sliding in, use the clean capture taken while the
-         * dock was off-screen so magnification can start right away. */
+         * returns the live screen behind it (maximized windows, etc.).  If the
+         * reveal's invisible spring tail is still finishing, reuse the clean
+         * capture taken while the dock was off-screen. */
         if (!g.shape_hover &&
             !(g.hover_bg && g.hover_bg_clean && g.hide_pos > 0.02))
             backdrop_refresh_hover();

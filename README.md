@@ -149,7 +149,7 @@ run manually (or appended to `~/.cache/macdock.log` from autostart).
 
 | Action | Result |
 | --- | --- |
-| Move cursor to bottom edge | Dock rises up (smooth slide); hovering the rising shelf magnifies immediately. It stays while the cursor is on the edge, shelf or tray |
+| Move cursor to bottom edge | Dock rises up (smooth slide). Hover magnification starts once the shelf reaches its resting position, so a cursor resting in the bottom edge strip does not make a tooltip flash in and collapse again. It stays while the cursor is on the edge, shelf or tray |
 | Move cursor off the dock | After a short grace period it slides back down |
 | Hover an app icon | Magnification + shelf expansion + tooltip |
 | Left click a non-running app | Launch it, then slide the dock away |
@@ -273,9 +273,14 @@ Rendering details worth knowing:
   The
   bottom trigger is a tiny `InputOnly` window that is re-raised above newly
   mapped windows while the dock is hidden; pointer queries on the root prevent
-  hiding while the cursor rests on the shelf or an embedded tray icon. If the
-  pointer moves up toward the still-rising shelf, the reveal waits for the
-  shelf to reach it instead of aborting mid-slide. Popup menus, tooltips,
+  hiding while the cursor rests on the shelf or an embedded tray icon. Hover
+  magnification and tooltips are deferred until the rising shelf reaches its
+  resting offset: a pointer resting in the bottom trigger strip is briefly
+  crossed by the rising shelf, and hovering there would make the tooltip flash
+  in and collapse again once the shelf settles above the pointer. Moving onto
+  the shelf during the reveal starts hover as soon as the slide lands, and
+  moving away aborts the reveal instead of finishing it only to hide again.
+  Popup menus, tooltips,
   notifications and drag icons are left above the dock when it re-raises above
   newly mapped windows, while fullscreen and always-on-top apps stay below it.
   The whole auto-hide/reveal code path is skipped when `auto_hide=0`.
