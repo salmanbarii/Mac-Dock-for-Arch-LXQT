@@ -431,15 +431,15 @@ static void ensure_idle_bg(void)
         return;
 
     int at_rest_idle = g.hide_pos <= 0.01 && !g.shape_hover && !g.hover_active;
-    cairo_surface_t *hover_src = NULL;
-    if (!at_rest_idle) {
-        if (g.hover_bg && g.hover_bg_clean)
-            hover_src = g.hover_bg;
-        else if (g.hover_bg && (g.shape_hover || g.hover_active))
-            hover_src = g.hover_bg;
-        else
-            return;
-    }
+    cairo_surface_t *hover_src = g.hover_bg;
+    if (!hover_src && !at_rest_idle)
+        return;
+    if (hover_src &&
+        (cairo_image_surface_get_width(hover_src) < g.win_w ||
+         cairo_image_surface_get_height(hover_src) < g.win_h))
+        hover_src = NULL;
+    if (!hover_src && !at_rest_idle)
+        return;
 
     cairo_surface_t *cap = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, nw, nh);
     if (cairo_surface_status(cap) != CAIRO_STATUS_SUCCESS) {
@@ -450,7 +450,7 @@ static void ensure_idle_bg(void)
     blit_image_rect(cap, ox - nx, oy - ny, g.idle_bg, 0, 0, ow, oh);
 
     if (left_w > 0) {
-        if (at_rest_idle) {
+        if (!hover_src) {
             cairo_surface_t *strip = capture_root_rect(g.win_x + nx, g.win_y + ny,
                                                        left_w, nh);
             if (!strip) { cairo_surface_destroy(cap); return; }
@@ -468,7 +468,7 @@ static void ensure_idle_bg(void)
     if (right_w > 0) {
         int dx = (ox + ow) - nx;
         int sxw = ox + ow;
-        if (at_rest_idle) {
+        if (!hover_src) {
             cairo_surface_t *strip = capture_root_rect(g.win_x + sxw, g.win_y + ny,
                                                        right_w, nh);
             if (!strip) { cairo_surface_destroy(cap); return; }
@@ -1612,16 +1612,19 @@ void render_tick(double now)
      * in, so the first pointer contact can hover immediately. */
     int reveal_in_progress = g.cfg.auto_hide && g.hide_target < 0.5 &&
                              g.hide_pos > 0.01;
+    if (!g.shape_hover && !g.hover_active) {
+        /* After a collapse (or during an idle slide/width change) make sure
+         * the background slice used under the shelf corners is current.
+         * Do this before freeing hover_bg: its clean full-window capture is
+         * the safest source for newly exposed shelf sides right after a
+         * hover shape collapses. */
+        ensure_idle_bg();
+    }
     if (!g.shape_hover && !want_hover && !reveal_in_progress) {
         backdrop_free_hover();
     }
-    if (!g.shape_hover && !g.hover_active) {
-        /* After a collapse (or during an idle slide/width change) make sure
-         * the background slice used under the shelf corners is current. */
-        ensure_idle_bg();
-        if (settled && !g.hover_active)
-            malloc_trim(0);
-    }
+    if (!g.shape_hover && !g.hover_active && settled)
+        malloc_trim(0);
 }
 
 void render_force_redraw(void)
