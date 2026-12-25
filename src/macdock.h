@@ -200,13 +200,15 @@ typedef struct Dock {
 
     /* Live screen captures used for compositor-free transparency:
      * idle_bg is a small slice behind the shelf (captured while the dock is
-     * unmapped or moved off-screen).  It provides the real background under
-     * the anti-aliased rounded corners; hover_bg is the full window content
-     * captured before the hover overlay expands. */
+     * unmapped or moved off-screen).  It fills the hide skirt, erases the old
+     * shelf silhouette from hover_bg when it shrinks, and backs the shelf's
+     * anti-aliasing fringe; hover_bg is the full window content captured
+     * before the hover overlay expands. */
     cairo_surface_t *idle_bg;
     int idle_bg_x, idle_bg_y, idle_bg_w, idle_bg_h;
     double idle_bg_shelf_w;     /* base shelf width idle_bg was captured for  */
     cairo_surface_t *hover_bg;
+    double hover_bg_shelf_w;    /* shelf width rendered when hover_bg was captured */
     int hover_bg_clean;         /* hover_bg captured with the dock off-screen */
 
     /* cached shelf glass */

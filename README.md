@@ -27,10 +27,11 @@ that strip into a floating glass shelf in the middle of the bottom edge:
   cursor touches the rising shelf — they do not wait for the slide to finish.
   The dock stays up while the cursor is on the bottom edge, the shelf, or a
   tray icon, and slides away again when you leave.
-- **Smooth rounded corners** — the glass shelf is drawn as an anti-aliased
-  Cairo surface over a freshly captured 2 px slice of the real background, and
-  the outer window shape is a plain rectangle around it. No 1-bit rounded shape
-  clipping and no stair-stepped border.
+- **Live rounded corners** — the glass shelf is drawn as an anti-aliased
+  Cairo surface with a 2 px transparent margin, and while idle the X bounding
+  shape follows the rounded shelf silhouette itself. The real desktop shows
+  through the corners live, even without a compositor and even when windows
+  move or change behind a visible dock.
 - **Glass shelf** — deep slate glass with cool light pools, top sheen, rim
   light and crisp inner highlights. It is a self-contained surface, so it looks
   good over a dark editor, a bright browser or the desktop.
@@ -232,15 +233,18 @@ Rendering details worth knowing:
   X11 pixmap back buffer that is also installed as the window's background
   pixmap. The bottom-edge trigger is a separate override-redirect `InputOnly`
   strip, kept on top of newly mapped windows while the dock is hidden.
-- **Smooth corners without a compositor:** the glass shelf is drawn as an
+- **Rounded corners without a compositor:** the glass shelf is drawn as an
   anti-aliased ARGB surface with a 2 px transparent margin. While the dock is
   unmapped (startup) or slid off-screen (auto-hide), `backdrop_capture_idle()`
-  grabs a small slice of the real screen behind where the shelf will appear.
-  The idle bounding shape is a plain rectangle around that slice, so the
-  rounded edge comes from alpha blending the shelf over the captured
-  background, not from a 1-bit rounded shape mask. There is no stair-stepped
-  border. The input shape remains the rounded shelf, so the 2 px margin is
-  click-through.
+  grabs a small slice of the real screen behind where the shelf will appear;
+  that slice fills the hide skirt, backs the anti-aliasing fringe and erases
+  the old shelf silhouette from the hover capture when the shelf shrinks. The
+  idle bounding and input shapes both follow the rounded shelf silhouette, so
+  the real desktop is visible through the corners live and the 2 px margin is
+  click-through. While hovering, a single `XGetImage` captures the live content
+  behind the whole overlay before the bounding shape expands and is replayed
+  under the lifted icons and tooltip, preserving the anti-aliased edge over
+  the live screen.
 - **No black flashes on shape changes:** the back buffer is the window
   background pixmap. Frames are always rendered into it *before* the bounding
   shape changes, so any newly exposed pixels (hover expansion, shelf growing
@@ -293,10 +297,12 @@ Rendering details worth knowing:
 - X11 only. Multi-monitor setups are rendered on the default X screen's bottom
   strip; changing resolution/rotation needs a dock restart.
 - There is no outer drop shadow outside the shelf (that needs a compositor).
-  The 2 px anti-aliasing fringe uses the background slice captured when the
-  dock was hidden/unmapped, so if content directly behind those few border
-  pixels changes while the dock stays visible, the fringe can lag until the
-  next reveal or hover. Hover/tooltip overflow always uses a fresh capture.
+  The shelf's rounded outline is clipped by a 1-bit X shape while idle, and the
+  few anti-aliasing pixels just inside that outline use the background slice
+  captured when the dock was hidden/unmapped. If content directly behind those
+  border pixels changes while the dock stays visible, a thin 1 px fringe can
+  lag until the next reveal or hover; the corners themselves show the live
+  desktop. Hover/tooltip overflow always uses a fresh capture.
 - With `auto_hide=1` the bottom `bottom_gap` pixels of the screen (5 px by
   default) belong to the input-only trigger strip, so clicks in that thin strip
   activate the dock instead of passing to a window below. Set `auto_hide=0` if

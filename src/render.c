@@ -280,6 +280,7 @@ void backdrop_free_hover(void)
         g.hover_bg = NULL;
     }
     g.hover_bg_clean = 0;
+    g.hover_bg_shelf_w = 0.0;
 }
 
 static cairo_surface_t *fallback_background(int w, int h)
@@ -507,6 +508,7 @@ void backdrop_refresh_hover(void)
     if (!s)
         s = fallback_background(g.win_w, g.win_h);
     g.hover_bg = s;
+    g.hover_bg_shelf_w = g.shelf_w;
 }
 
 /*
@@ -524,9 +526,11 @@ void backdrop_capture_hover_hidden(void)
 
 /*
  * The glass shelf is a self-contained anti-aliased surface with a small
- * transparent margin.  The margin is composited over the captured background
- * slice, which gives smooth rounded corners while the outer window shape
- * stays a plain rectangle (no 1-bit shape stair-stepping).
+ * transparent margin.  While idle the window's bounding shape follows the
+ * rounded shelf silhouette itself, so the real desktop shows live through the
+ * corners even without a compositor.  On hover the shape expands to the whole
+ * window and the shelf's anti-aliased margin is composited over the captured
+ * full-window backdrop instead.
  */
 void render_build_shelf(void)
 {
@@ -703,9 +707,13 @@ static void build_shelf_mask(void)
 }
 
 /* hover_bounding = 1 expands the visible shape to the whole window and keeps
- * only the shelf region in the input shape.  0 clips the window to the plain
- * rectangular box around the shelf: the box includes a 2 px transparent
- * anti-aliasing margin, so its outer edge never shows shape stair-stepping.
+ * only the shelf region in the input shape.  0 clips the window to the shelf
+ * silhouette itself (rounded corners included), matching the input shape.
+ * That lets the real desktop show through the rounded corners live, even
+ * without a compositor and while the background changes behind a dock that
+ * never auto-hides.  During the hide slide the shape temporarily becomes a
+ * rectangle with a small skirt above the shelf, filled from the background
+ * slice so rows uncovered by XMoveWindow do not ghost.
  * The window background pixmap is the back buffer, which means areas newly
  * exposed by a shape change are filled from the freshly rendered frame rather
  * than flashing black. */
@@ -716,6 +724,8 @@ static void apply_shape_common(int hover_bounding, int skirt_top)
     if (hover_bounding) {
         XRectangle full = {0, 0, (unsigned short)g.win_w, (unsigned short)g.win_h};
         XShapeCombineRectangles(g.dpy, g.win, ShapeBounding, 0, 0, &full, 1, ShapeSet, Unsorted);
+    } else if (skirt_top == 0) {
+        XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
     } else {
         int bx, by, bw, bh;
         compute_box(g.shelf_w, &bx, &by, &bw, &bh);
@@ -1305,27 +1315,34 @@ void render_frame(double now)
      * A clean full-window capture already contains that screen content at the
      * right position, so don't paste the resting slice over it while sliding. */
     if (g.idle_bg && !(hover_bg_used && g.hover_bg_clean && slide != 0)) {
-        int draw_y, draw_h;
         if (!s_render_hover || hide_slide) {
             /* Idle/hide frames keep the whole captured slice screen-aligned.
-             * The rows above the shelf are clipped by the normal idle shape,
-             * but are already correct background when the hide skirt opens
+             * The rows above the shelf are filled when the hide skirt opens
              * and while the whole window slides down. */
-            draw_y = g.idle_bg_y - slide;
-            draw_h = g.idle_bg_h;
-        } else {
-            /* Hover frames use the live full-window capture everywhere else;
-             * only restore the slice directly behind the glass shelf. */
-            int bx, by, bw, bh;
-            compute_box(g.shelf_w, &bx, &by, &bw, &bh);
-            (void)bx;
-            (void)bw;
-            draw_y = by;
-            draw_h = bh;
+            cairo_set_source_surface(cr, g.idle_bg, g.idle_bg_x,
+                                     g.idle_bg_y - slide);
+            cairo_rectangle(cr, g.idle_bg_x, g.idle_bg_y - slide,
+                            g.idle_bg_w, g.idle_bg_h);
+            cairo_fill(cr);
+        } else if (g.hover_bg) {
+            /* Hover frames already replay the live full-window capture, whose
+             * rounded corners are live desktop pixels because the idle shape
+             * no longer covers them.  Only erase the old shelf silhouette
+             * captured in hover_bg, clipped to that rounded silhouette so no
+             * stale corner rectangle is pasted back over the live desktop. */
+            double ow = g.hover_bg_shelf_w;
+            if (ow > 1.0) {
+                double sx = (g.sw - ow) * 0.5;
+                cairo_save(cr);
+                rr(cr, floor(sx), g.shelf_y, ceil(ow), g.cfg.shelf_height,
+                   (double)lround(shelf_radius()));
+                cairo_clip(cr);
+                cairo_set_source_surface(cr, g.idle_bg, g.idle_bg_x,
+                                         g.idle_bg_y - slide);
+                cairo_paint(cr);
+                cairo_restore(cr);
+            }
         }
-        cairo_set_source_surface(cr, g.idle_bg, g.idle_bg_x, g.idle_bg_y - slide);
-        cairo_rectangle(cr, g.idle_bg_x, draw_y, g.idle_bg_w, draw_h);
-        cairo_fill(cr);
     }
 
     if (!g.shelf_surf || fabs(g.shelf_surf_w - g.shelf_w) > 0.05)
