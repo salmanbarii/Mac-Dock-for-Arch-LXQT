@@ -744,15 +744,87 @@ static void apply_shape_common(int hover_bounding, int skirt_top)
     }
 }
 
-void render_apply_shape(int hover_bounding)
+static void mask_add_rect(XRectangle *r, int x, int y, int w, int h)
 {
-    apply_shape_common(hover_bounding, 0);
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > g.win_w) w = g.win_w - x;
+    if (y + h > g.win_h) h = g.win_h - y;
+    if (w <= 0 || h <= 0)
+        return;
+    r->x = (short)x;
+    r->y = (short)y;
+    r->width = (unsigned short)w;
+    r->height = (unsigned short)h;
 }
 
-void render_update_input_shape(void)
+/*
+ * While hovered, the shelf itself is clipped to the same rounded silhouette
+ * as the idle shape so live desktop pixels remain visible through its corners
+ * and outside its edges.  Only the parts that actually draw above the shelf
+ * (icons lifted by magnification and the tooltip) get extra opaque regions
+ * backed by the hover capture.  Keeping the bounding shape tight avoids
+ * freezing the entire 1280x127 window strip over animated content.
+ */
+static double app_bottom_for(const App *a, double size, double bounce);
+static int tooltip_geometry(double *x, double *y, double *w, double *h);
+
+static int collect_hover_overlay_rects(XRectangle *rects, int max)
+{
+    int n = 0;
+    for (int i = 0; i < g.napps && n < max; i++) {
+        App *a = g.apps[i];
+        if (a->size < 1.0 || !a->icon)
+            continue;
+        double bottom = app_bottom_for(a, a->size, a->bounce);
+        double top = bottom - a->size;
+        if (top >= g.shelf_y - 0.5)
+            continue;
+        int x0 = (int)floor(a->cx - a->size * 0.5) - 1;
+        int x1 = (int)ceil(a->cx + a->size * 0.5) + 1;
+        int y0 = (int)floor(top) - 1;
+        int y1 = (int)ceil(bottom) + 1;
+        mask_add_rect(&rects[n++], x0, y0, x1 - x0, y1 - y0);
+    }
+    double tx, ty, tw, th;
+    if (n < max && tooltip_geometry(&tx, &ty, &tw, &th)) {
+        int x0 = (int)floor(tx);
+        int y0 = (int)floor(ty);
+        mask_add_rect(&rects[n++], x0, y0, (int)ceil(tx + tw) - x0,
+                      (int)ceil(ty + th) - y0);
+    }
+    return n;
+}
+
+void render_apply_shape(int hover_bounding)
+{
+    if (hover_bounding) {
+        /* Kept for API compatibility; hover shapes are tight and updated per
+         * frame by present_frame(). */
+        build_shelf_mask();
+        XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
+        XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
+        return;
+    }
+    apply_shape_common(0, 0);
+}
+
+static void apply_hover_shapes(void)
 {
     build_shelf_mask();
+    /* Input still only responds on the shelf silhouette itself. */
     XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
+
+    XRectangle rects[96];
+    int nr = collect_hover_overlay_rects(rects, 96);
+    if (nr > 0) {
+        XSetForeground(g.dpy, g.mask_gc, 1);
+        for (int i = 0; i < nr; i++) {
+            XFillRectangle(g.dpy, g.mask, g.mask_gc, rects[i].x, rects[i].y,
+                           rects[i].width, rects[i].height);
+        }
+    }
+    XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
 }
 
 /* Cache the last idle bounding box so unchanged frames do not poke the X
@@ -1243,28 +1315,39 @@ static void render_tip_cache(void)
     snprintf(g.tip_cache_name, sizeof(g.tip_cache_name), "%s", g.tip_name);
 }
 
-static void draw_tooltip(cairo_t *cr)
+static int tooltip_geometry(double *x, double *y, double *w, double *h)
 {
     if (g.tip_alpha <= 0.012 || !g.tip_name[0])
-        return;
+        return 0;
     render_tip_cache();
     if (!g.tip_surf)
-        return;
+        return 0;
 
     double W = g.tip_cache_w, H = g.tip_cache_h;
     double pill_h = H - 8.0;
-    double x = g.tip_cx - W * 0.5;
-    if (x + 4.0 < 2.0)
-        x = -2.0;
-    if (x + W - 4.0 > g.sw - 2.0)
-        x = g.sw - 2.0 - (W - 4.0);
-    double y = g.tip_bottom - pill_h - 2.0;
-    if (y < 0.0)
-        y = 0.0;
+    double tx = g.tip_cx - W * 0.5;
+    if (tx + 4.0 < 2.0)
+        tx = -2.0;
+    if (tx + W - 4.0 > g.sw - 2.0)
+        tx = g.sw - 2.0 - (W - 4.0);
+    double ty = g.tip_bottom - pill_h - 2.0;
+    if (ty < 0.0)
+        ty = 0.0;
     double maxy = g.shelf_y - pill_h - 2.0;
-    if (y > maxy)
-        y = maxy;
+    if (ty > maxy)
+        ty = maxy;
+    *x = tx;
+    *y = ty;
+    *w = W;
+    *h = H;
+    return 1;
+}
 
+static void draw_tooltip(cairo_t *cr)
+{
+    double x, y, W, H;
+    if (!tooltip_geometry(&x, &y, &W, &H))
+        return;
     cairo_set_source_surface(cr, g.tip_surf, x, y);
     cairo_paint_with_alpha(cr, g.tip_alpha);
 }
@@ -1404,18 +1487,12 @@ static void present_frame(int want_hover, double now)
     if (want_hover) {
         s_render_hover = 1;
         render_frame(now);
-        if (!g.shape_hover) {
-            /* First frame of hover: the back buffer already holds the real
-             * backdrop for the whole overlay, and it is also the window's
-             * background pixmap, so the newly exposed area never flashes. */
-            render_apply_shape(1);
-            s_idle_box_valid = 0;
-            g.shape_hover = 1;
-        } else {
-            /* Bounding shape stays full-window; only the input region follows
-             * the animated shelf width. */
-            render_update_input_shape();
-        }
+        /* Tighten the bounding shape to the rounded shelf plus only the
+         * lifted-icon/tooltip regions currently drawn above it, tracking the
+         * animation each frame.  Live desktop stays visible everywhere else. */
+        apply_hover_shapes();
+        s_idle_box_valid = 0;
+        g.shape_hover = 1;
         copy_to_window();
     } else if (g.shape_hover) {
         if (g.cfg.auto_hide && g.hide_target > 0.5) {
