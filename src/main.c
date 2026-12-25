@@ -1040,8 +1040,16 @@ static void handle_event(XEvent *ev)
             break;
         }
         if (ev->xcrossing.window == g.win) {
-            if (ev->xcrossing.detail == NotifyInferior)
-                break; /* moved into an embedded tray icon */
+            if (ev->xcrossing.detail == NotifyInferior) {
+                /* Moved into an embedded tray icon: the child receives the
+                 * motion events from now on, so update the hover position to
+                 * the tray icon instead of leaving the old icon magnified
+                 * with a stale tooltip.  Hover stays active so the dock does
+                 * not auto-hide while the pointer is on the tray. */
+                g.hover_x = (double)(ev->xcrossing.x_root - g.win_x);
+                kick_animation();
+                break;
+            }
             hover_end();
             if (g.cfg.auto_hide && !g.pointer_in_trigger)
                 schedule_hide_in(0.22);
