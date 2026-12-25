@@ -1009,6 +1009,13 @@ void render_compute_targets(void)
             App *a = g.apps[i];
             a->tsize = base;
             a->tcx = base_sx + pad + i * (base + gap) + base * 0.5;
+            if (a->animate_in) {
+                a->cx = a->tcx;
+                a->vcx = 0.0;
+                a->size = 1.0;
+                a->vsize = 0.0;
+                a->animate_in = 0;
+            }
         }
         clamp_shelf_values();
         return;
@@ -1048,8 +1055,16 @@ void render_compute_targets(void)
 
     g.shelf_tw = total;
     for (int i = 0; i < n; i++) {
-        g.apps[i]->tsize = sizes[i];
-        g.apps[i]->tcx = centers[i];
+        App *a = g.apps[i];
+        a->tsize = sizes[i];
+        a->tcx = centers[i];
+        if (a->animate_in) {
+            a->cx = a->tcx;
+            a->vcx = 0.0;
+            a->size = 1.0;
+            a->vsize = 0.0;
+            a->animate_in = 0;
+        }
     }
     clamp_shelf_values();
 }

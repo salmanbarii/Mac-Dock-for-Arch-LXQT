@@ -100,6 +100,7 @@ typedef struct App {
     cairo_surface_t *icon;
     int pinned;             /* part of the configured pinned list           */
     int order;              /* stable order inside the app list             */
+    int animate_in;         /* first layout should pop in at its slot       */
 
     /* running state */
     int nwin;

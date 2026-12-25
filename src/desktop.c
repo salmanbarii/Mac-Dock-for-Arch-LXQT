@@ -631,6 +631,7 @@ App *app_create_dynamic(DesktopEntry *e, const char *key, int order)
 {
     App *a = app_alloc();
     a->kind = e ? APP_DESKTOP : APP_ADHOC;
+    a->animate_in = 1;
     a->entry = e;
     a->order = order;
     if (e) {
