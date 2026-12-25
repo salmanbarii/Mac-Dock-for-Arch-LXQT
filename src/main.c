@@ -105,6 +105,12 @@ void atoms_init(void)
     INTERN(a_net_wm_window_type_splash, "_NET_WM_WINDOW_TYPE_SPLASH");
     INTERN(a_net_wm_window_type_dialog, "_NET_WM_WINDOW_TYPE_DIALOG");
     INTERN(a_net_wm_window_type_normal, "_NET_WM_WINDOW_TYPE_NORMAL");
+    INTERN(a_net_wm_window_type_popup_menu, "_NET_WM_WINDOW_TYPE_POPUP_MENU");
+    INTERN(a_net_wm_window_type_dropdown_menu, "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU");
+    INTERN(a_net_wm_window_type_tooltip, "_NET_WM_WINDOW_TYPE_TOOLTIP");
+    INTERN(a_net_wm_window_type_notification, "_NET_WM_WINDOW_TYPE_NOTIFICATION");
+    INTERN(a_net_wm_window_type_dnd, "_NET_WM_WINDOW_TYPE_DND");
+    INTERN(a_net_wm_window_type_combo, "_NET_WM_WINDOW_TYPE_COMBO");
     INTERN(a_net_wm_strut, "_NET_WM_STRUT");
     INTERN(a_net_wm_strut_partial, "_NET_WM_STRUT_PARTIAL");
     INTERN(a_net_wm_state_sticky, "_NET_WM_STATE_STICKY");
@@ -524,6 +530,53 @@ static int dock_not_hidden(void)
     return g.hide_target < 0.5 || g.hide_pos < g.hidden_offset - 0.5;
 }
 
+/*
+ * Popup menus, tooltips, notifications and drag icons are override-redirect
+ * windows that are meant to float above the dock.  Re-raising the dock (and
+ * its bottom-edge trigger) whenever one maps or moves would cover them, so
+ * leave those alone while still keeping the dock above fullscreen games and
+ * ordinary application windows.
+ */
+static int window_is_popup_overlay(Window w)
+{
+    XWindowAttributes wa;
+    if (!w || !XGetWindowAttributes(g.dpy, w, &wa))
+        return 0;
+    if (!wa.override_redirect)
+        return 0;
+
+    Atom actual = None;
+    int format = 0;
+    unsigned long n = 0, after = 0;
+    unsigned char *data = NULL;
+    if (XGetWindowProperty(g.dpy, w, g.a_net_wm_window_type, 0, 8, False,
+                           XA_ATOM, &actual, &format, &n, &after, &data) == Success &&
+        data) {
+        int popup = 0;
+        if (format == 32) {
+            Atom *types = (Atom *)data;
+            for (unsigned long i = 0; i < n && !popup; i++) {
+                Atom t = types[i];
+                if (t == g.a_net_wm_window_type_popup_menu ||
+                    t == g.a_net_wm_window_type_dropdown_menu ||
+                    t == g.a_net_wm_window_type_menu ||
+                    t == g.a_net_wm_window_type_tooltip ||
+                    t == g.a_net_wm_window_type_notification ||
+                    t == g.a_net_wm_window_type_dnd ||
+                    t == g.a_net_wm_window_type_combo)
+                    popup = 1;
+            }
+        }
+        XFree(data);
+        if (popup)
+            return 1;
+    }
+
+    /* Untyped override-redirect windows: fullscreen games still get the dock
+     * raised above them, while smaller transient popups stay on top. */
+    return !(wa.x <= 0 && wa.y <= 0 && wa.width >= g.sw && wa.height >= g.sh);
+}
+
 /* Is the pointer currently over the dock window (shelf or tray child) or the
  * bottom-edge trigger strip?  Queried on the root so it also sees embedded
  * tray children. */
@@ -845,8 +898,10 @@ static void handle_event(XEvent *ev)
          * above the dock.  Keep the trigger on top too, even while the dock is
          * visible, so resting the pointer on the bottom edge never starts a
          * hide/reveal bounce.  Re-raise the dock above newly mapped/
-         * fullscreen/always-on-top windows. */
-        if (ev->xmap.window != g.win && ev->xmap.window != g.trigger_win) {
+         * fullscreen/always-on-top windows, but not above popup menus,
+         * tooltips or notifications. */
+        if (ev->xmap.window != g.win && ev->xmap.window != g.trigger_win &&
+            !window_is_popup_overlay(ev->xmap.window)) {
             trigger_raise();
             if (dock_not_hidden())
                 dock_raise();
@@ -855,7 +910,8 @@ static void handle_event(XEvent *ev)
 
     case ConfigureNotify:
         if (ev->xconfigure.event == g.root && ev->xconfigure.window != g.root &&
-            ev->xconfigure.window != g.win && ev->xconfigure.window != g.trigger_win) {
+            ev->xconfigure.window != g.win && ev->xconfigure.window != g.trigger_win &&
+            !window_is_popup_overlay(ev->xconfigure.window)) {
             trigger_raise();
             if (dock_not_hidden())
                 dock_raise();

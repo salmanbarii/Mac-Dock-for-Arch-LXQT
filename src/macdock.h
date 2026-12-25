@@ -158,6 +158,9 @@ typedef struct Dock {
     Atom a_net_wm_window_type_menu, a_net_wm_window_type_utility;
     Atom a_net_wm_window_type_splash, a_net_wm_window_type_dialog;
     Atom a_net_wm_window_type_normal;
+    Atom a_net_wm_window_type_popup_menu, a_net_wm_window_type_dropdown_menu;
+    Atom a_net_wm_window_type_tooltip, a_net_wm_window_type_notification;
+    Atom a_net_wm_window_type_dnd, a_net_wm_window_type_combo;
     Atom a_net_wm_strut, a_net_wm_strut_partial;
     Atom a_net_wm_state_sticky, a_net_wm_state_above;
     Atom a_net_system_tray_s, a_net_system_tray_opcode, a_xembed;
