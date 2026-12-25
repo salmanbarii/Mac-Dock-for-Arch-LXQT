@@ -4,9 +4,11 @@
  * Rendering is done with Cairo into an X11 back buffer.  The window is shaped
  * with the X Shape extension so it works with or without a compositor and
  * without reserving a work-area strut: idle it is only the rounded glass
- * shelf.  When hover expands the shape to show lifted icons and the tooltip,
- * a fresh XGetImage of the live screen behind the dock is replayed underneath,
- * which makes the overflow look genuinely transparent and click-through.
+ * shelf.  When hover lifts icons and shows the tooltip, the bounding shape
+ * grows only to their silhouettes (plus the shelf) and a fresh XGetImage of
+ * the live screen behind the dock is replayed underneath, which makes the
+ * overflow look genuinely transparent while the rest of the desktop stays
+ * live and click-through.
  */
 #ifndef MACDOCK_H
 #define MACDOCK_H
@@ -31,7 +33,8 @@
 #define MAX_RIGHT_ITEMS 20
 /* Small transparent margin around the shelf in the overlay window.  It lets
  * the rounded corners be anti-aliased against a freshly captured slice of the
- * real background while the outer window shape stays a plain rectangle. */
+ * real background while the window shape is clipped to the rounded shelf
+ * (idle) or the tight shelf + lifted-icon + tooltip silhouettes (hover). */
 #define SHELF_AA_MARGIN 2
 
 /* ------------------------------------------------------------------ */

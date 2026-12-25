@@ -528,9 +528,9 @@ void backdrop_capture_hover_hidden(void)
  * The glass shelf is a self-contained anti-aliased surface with a small
  * transparent margin.  While idle the window's bounding shape follows the
  * rounded shelf silhouette itself, so the real desktop shows live through the
- * corners even without a compositor.  On hover the shape expands to the whole
- * window and the shelf's anti-aliased margin is composited over the captured
- * full-window backdrop instead.
+ * corners even without a compositor.  On hover the shape expands only to the
+ * opaque silhouettes of lifted icons and the tooltip above the shelf, with
+ * the shelf's anti-aliased margin composited over the captured backdrop.
  */
 void render_build_shelf(void)
 {
@@ -706,25 +706,19 @@ static void build_shelf_mask(void)
     fill_round_rect_mask(x, y, w, h, r);
 }
 
-/* hover_bounding = 1 expands the visible shape to the whole window and keeps
- * only the shelf region in the input shape.  0 clips the window to the shelf
- * silhouette itself (rounded corners included), matching the input shape.
- * That lets the real desktop show through the rounded corners live, even
- * without a compositor and while the background changes behind a dock that
- * never auto-hides.  During the hide slide the shape temporarily becomes a
- * rectangle with a small skirt above the shelf, filled from the background
- * slice so rows uncovered by XMoveWindow do not ghost.
+/* Clip the visible and input shapes to the rounded shelf silhouette (or,
+ * during the hide slide, a rectangle with a small background skirt above the
+ * shelf so rows uncovered by XMoveWindow do not ghost).  Hover uses the tight
+ * shape built by apply_hover_shapes() instead.  The shelf's rounded corners
+ * let the real desktop show through live, even without a compositor.
  * The window background pixmap is the back buffer, which means areas newly
  * exposed by a shape change are filled from the freshly rendered frame rather
  * than flashing black. */
-static void apply_shape_common(int hover_bounding, int skirt_top)
+static void apply_shape_common(int skirt_top)
 {
     build_shelf_mask();
     XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
-    if (hover_bounding) {
-        XRectangle full = {0, 0, (unsigned short)g.win_w, (unsigned short)g.win_h};
-        XShapeCombineRectangles(g.dpy, g.win, ShapeBounding, 0, 0, &full, 1, ShapeSet, Unsorted);
-    } else if (skirt_top == 0) {
+    if (skirt_top == 0) {
         XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
     } else {
         int bx, by, bw, bh;
@@ -915,15 +909,9 @@ static void fill_tooltip_silhouette(double tx, double ty)
 
 void render_apply_shape(int hover_bounding)
 {
-    if (hover_bounding) {
-        /* Kept for API compatibility; hover shapes are tight and updated per
-         * frame by present_frame(). */
-        build_shelf_mask();
-        XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
-        XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
-        return;
-    }
-    apply_shape_common(0, 0);
+    /* Hover shapes are tight and updated per frame by present_frame(). */
+    (void)hover_bounding;
+    apply_shape_common(0);
 }
 
 static void apply_hover_shapes(void)
@@ -979,7 +967,7 @@ static void apply_idle_shape_cached(int skirt_top)
     if (s_idle_box_valid && bx == s_idle_bx && by == s_idle_by &&
         bw == s_idle_bw && bh == s_idle_bh)
         return;
-    apply_shape_common(0, skirt_top);
+    apply_shape_common(skirt_top);
     s_idle_bx = bx;
     s_idle_by = by;
     s_idle_bw = bw;
@@ -1636,7 +1624,7 @@ static void present_frame(int want_hover, double now)
              * background skirt) first and render a clean idle frame, so no
              * stale hover backdrop or exposed shelf corners can ghost while
              * the window slides down. */
-            apply_shape_common(0, skirt);
+            apply_shape_common(skirt);
             mark_idle_box_current(skirt);
             g.shape_hover = 0;
             ensure_idle_bg();
@@ -1649,7 +1637,7 @@ static void present_frame(int want_hover, double now)
             s_render_hover = 1;
             render_frame(now);
             copy_to_window();
-            apply_shape_common(0, 0);
+            apply_shape_common(0);
             mark_idle_box_current(0);
             g.shape_hover = 0;
         }

@@ -41,13 +41,17 @@ that strip into a floating glass shelf in the middle of the bottom edge:
   60 fps only while something is moving.
 - **Hover tooltips** — a small glass label above the icon ("Brave", "Files",
   "Volume 50%", the full date, ...), fading in and out.
+- **Tight hover shape** — while hovering, only the shelf, the opaque lifted-icon
+  silhouettes and the tooltip are drawn by the dock; the rest of the desktop
+  keeps animating and stays click-through, and lifted icons remain clickable.
 - **Running indicators** — running apps get a soft dot under the icon; the
   active app's dot is brighter and larger. With `auto_hide=0`, launching an app
   also plays a short two-hop Dock bounce.
 - **Pinned + running apps** — your pinned favourites stay on the left; any
-  other running window shows up automatically as a temporary icon and
-  disappears when its last window closes. Clicking a running app raises it (or
-  cycles through its windows); clicking a non-running app launches it.
+  other running window shows up automatically as a temporary icon (popping in
+  at its slot) and disappears when its last window closes. Clicking a running
+  app raises it (or cycles through its windows); clicking a non-running app
+  launches it.
 - **Launchpad-style Applications button** — the colourful 3×3 grid on the far
   left opens `lxqt-runner` (the old Alt+F2 launcher).
 - **Right-hand cluster** — divider, Trash, XEmbed system tray, speaker and clock:
@@ -243,18 +247,20 @@ Rendering details worth knowing:
   idle bounding and input shapes both follow the rounded shelf silhouette, so
   the real desktop is visible through the corners live and the 2 px margin is
   click-through. While hovering, a single `XGetImage` captures the live content
-  behind the whole overlay before the bounding shape expands and is replayed
-  under the lifted icons and tooltip, preserving the anti-aliased edge over
-  the live screen.
+  behind the dock window and is replayed under the lifted icons and tooltip.
+  The bounding shape expands only to the shelf silhouette plus the opaque
+  alpha silhouettes of the lifted icons and the tooltip pill, so transparent
+  corners and the rest of the desktop keep showing the live screen.
 - **No black flashes on shape changes:** the back buffer is the window
   background pixmap. Frames are always rendered into it *before* the bounding
   shape changes, so any newly exposed pixels (hover expansion, shelf growing
   for a new app) are filled from the freshly rendered frame instead of the
-  window's background pixel. While hovering, a single `XGetImage` captures the
-  live content behind the whole overlay before expansion and is replayed under
-  the lifted icons/tooltip. When collapsing after a normal hover, the overlay
-  frame stays up until the shape is trimmed; idle shape updates are cached so
-  unchanged frames never touch the shape extension.
+  window's background pixel. While hovering, the tight shape is recomputed
+  each frame for the shelf, lifted icons and tooltip; the lifted icons are also
+  in the input shape so the pointer can move up onto them without collapsing
+  hover. When collapsing after a normal hover, the overlay frame stays up until
+  the shape is trimmed; idle shape updates are cached so unchanged frames never
+  touch the shape extension.
 - **Auto-hide that cannot ghost:** clicking an app/launcher/trash calls
   `render_snap_to_idle()`, snapping icons, shelf width and tooltip to rest,
   trimming the overlay shape immediately and rendering a clean idle frame
@@ -267,8 +273,12 @@ Rendering details worth knowing:
   one unit, so there is no per-frame shape clipping during the slide. The
   bottom trigger is a tiny `InputOnly` window that is re-raised above newly
   mapped windows while the dock is hidden; pointer queries on the root prevent
-  hiding while the cursor rests on the shelf or an embedded tray icon. The
-  whole auto-hide/reveal code path is skipped when `auto_hide=0`.
+  hiding while the cursor rests on the shelf or an embedded tray icon. If the
+  pointer moves up toward the still-rising shelf, the reveal waits for the
+  shelf to reach it instead of aborting mid-slide. Popup menus, tooltips,
+  notifications and drag icons are left above the dock when it re-raises above
+  newly mapped windows, while fullscreen and always-on-top apps stay below it.
+  The whole auto-hide/reveal code path is skipped when `auto_hide=0`.
 - Hover targets are solved iteratively: each icon's magnification is
   `cos²(u)` of its distance from the cursor, then icons are re-laid out and the
   shelf width grows by exactly the extra icon widths. Spring-integrated icon
@@ -276,8 +286,10 @@ Rendering details worth knowing:
   60 fps.
 - XEmbed tray icons are reparented into the dock window, resized to
   `tray_size`×`tray_size` (20×20 here) and repositioned whenever the shelf
-  moves. Tray clients using a visual depth different from the dock (32-bit
-  ARGB icon windows) are skipped with a logged notice; 24-bit icons
+  moves. A client that mapped its window before requesting to dock is first
+  withdrawn cleanly from the window manager so the WM cannot unmap or steal it
+  back mid-dock. Tray clients using a visual depth different from the dock
+  (32-bit ARGB icon windows) are skipped with a logged notice; 24-bit icons
   (nm-applet, Discord, notification/clipboard applets here) dock normally.
 - No `lxqt-panel`, Qt, GTK, GVFS, WebKit or other heavy runtime is linked.
 
@@ -314,8 +326,9 @@ Rendering details worth knowing:
   always-on-top windows (Discord, browsers, games, video players) when you move
   the pointer to the bottom edge. Applications that grab the pointer/kernel
   input exclusively can still intercept cursor movement before X11 sees it.
-  The shelf is click-through outside its rounded rect; lifted icon tops above
-  the shelf edge are visual only while the pointer stays on the shelf.
+  The shelf and tooltip are click-through outside their silhouettes, while
+  lifted icon tops above the shelf edge stay part of the input shape and can
+  be clicked or hovered.
 - A panel conflict (another tray owner) is reported and MacDock exits rather
   than running with two trays. Stop `lxqt-panel` first or use `install.sh`.
 - Icons that only exist as SVG are shown with their PNG equivalent when one is
