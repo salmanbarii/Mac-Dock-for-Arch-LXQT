@@ -683,6 +683,15 @@ static void hover_end(void)
     }
 }
 
+static int pointer_could_land_on_shelf(int rx, int ry)
+{
+    double sx = (g.sw - g.shelf_w) * 0.5;
+    double top = g.win_y + g.shelf_y;
+    double bottom = top + g.cfg.shelf_height;
+    return rx >= sx - 4.0 && rx <= sx + g.shelf_w + 4.0 &&
+           ry >= top - 4.0 && ry <= bottom + 4.0;
+}
+
 /* After an unhide animation settles, the pointer may already be resting on
  * the shelf (or have left again).  Synthesize the hover start if appropriate. */
 static void maybe_finish_hover_pending(void)
@@ -703,9 +712,19 @@ static void maybe_finish_hover_pending(void)
         return;
     if (top != g.win) {
         /* Once the slide has settled without the pointer on the shelf, stop
-         * polling; a later Enter/Motion event will start hover normally. */
-        if (g.hide_pos <= 0.02)
+         * polling; a later Enter/Motion event will start hover normally.  If
+         * the pointer left the bottom edge during the reveal and never landed
+         * on the shelf, slide back down after the usual grace period. */
+        if (g.hide_pos <= 0.02) {
             g.hover_pending = 0;
+            if (!g.pointer_in_trigger)
+                schedule_hide_in(0.18);
+        } else if (!g.pointer_in_trigger && !pointer_could_land_on_shelf(rx, ry)) {
+            /* Pointer moved away while the shelf is still rising and can no
+             * longer land on it: don't finish the reveal just to hide again. */
+            g.hover_pending = 0;
+            schedule_hide_in(0.18);
+        }
         return;
     }
     double px = (double)(rx - g.win_x);
@@ -846,9 +865,17 @@ static void handle_event(XEvent *ev)
         if (ev->xcrossing.window == g.trigger_win) {
             g.pointer_in_trigger = 0;
             /* Moving up from the trigger zone may land on the shelf (Enter
-             * cancels this) or miss it (dock hides again). */
-            if (!g.hover_active && g.hide_target < 0.5)
-                schedule_hide_in(0.18);
+             * cancels this) or miss it (dock hides again).  While the dock is
+             * still rising and the pointer is over the shelf's future path,
+             * wait for the shelf to reach it instead of starting a hide timer
+             * that could abort the reveal mid-slide. */
+            if (!g.hover_active && g.hide_target < 0.5) {
+                int waiting = g.hide_pos > 0.02 && g.hover_pending &&
+                              pointer_could_land_on_shelf(ev->xcrossing.x_root,
+                                                          ev->xcrossing.y_root);
+                if (!waiting)
+                    schedule_hide_in(0.18);
+            }
             break;
         }
         if (ev->xcrossing.window == g.win) {
