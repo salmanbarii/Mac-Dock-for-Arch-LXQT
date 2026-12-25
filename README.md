@@ -242,8 +242,9 @@ Rendering details worth knowing:
   anti-aliased ARGB surface with a 2 px transparent margin. While the dock is
   unmapped (startup) or slid off-screen (auto-hide), `backdrop_capture_idle()`
   grabs a small slice of the real screen behind where the shelf will appear;
-  that slice fills the hide skirt, backs the anti-aliasing fringe and erases
-  the old shelf silhouette from the hover capture when the shelf shrinks. The
+  that slice backs the anti-aliasing fringe, stays screen-aligned under the
+  shelf while it slides, and erases the old shelf silhouette from the hover
+  capture when the shelf shrinks. The
   idle bounding and input shapes both follow the rounded shelf silhouette, so
   the real desktop is visible through the corners live and the 2 px margin is
   click-through. While hovering, a single `XGetImage` captures the live content
@@ -264,13 +265,12 @@ Rendering details worth knowing:
 - **Auto-hide that cannot ghost:** clicking an app/launcher/trash calls
   `render_snap_to_idle()`, snapping icons, shelf width and tooltip to rest,
   trimming the overlay shape immediately and rendering a clean idle frame
-  before the whole window slides away via `XMoveWindow`. During the slide the
-  shell carries a 24 px background-filled skirt above the shelf (captured while
-  the dock was hidden, drawn screen-aligned), so the rows exposed behind the
-  moving window contain clean background instead of leftover shelf corners
-  while the window underneath repaints. The skirt is trimmed back to the tight
-  shelf box once the dock is fully hidden. A 127 px-tall shaped window moves as
-  one unit, so there is no per-frame shape clipping during the slide. The
+  before the whole window slides away via `XMoveWindow`. The window keeps its
+  rounded shelf shape throughout the slide and its background slice is drawn
+  screen-aligned, so animated desktop content behind the shelf does not leave
+  a stale rectangular band or ghosted corners. A 127 px-tall shaped window
+  moves as one unit, so there is no per-frame shape clipping during the slide.
+  The
   bottom trigger is a tiny `InputOnly` window that is re-raised above newly
   mapped windows while the dock is hidden; pointer queries on the root prevent
   hiding while the cursor rests on the shelf or an embedded tray icon. If the

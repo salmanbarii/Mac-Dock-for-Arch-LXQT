@@ -17,12 +17,6 @@
 #endif
 
 #define SHELF_RADIUS 26.0
-/* Extra background-filled headroom above the shelf while the dock slides down.
- * When the window moves down, the screen rows it uncovers at the old top edge
- * are filled with captured background instead of leaving a stale shelf-top
- * ghost until the window underneath repaints.  Must exceed the largest single
- * animation step (dt is capped at 33 ms -> <= 21 px). */
-#define HIDE_SKIRT_PX 24
 
 static int s_render_hover; /* whether the frame currently being built is in hover mode */
 
@@ -303,11 +297,10 @@ static int idle_bg_rect_for_width(double width, int *sx, int *sy, int *sw,
 {
     int bx, by, bw, bh;
     compute_box(width, &bx, &by, &bw, &bh);
-    /* Capture upward through the hide skirt and all the way to the bottom of
-     * the overlay window.  The extra rows are used (screen-aligned) as the
-     * background under the shelf while it slides down, and as the top skirt
-     * that prevents stale exposed shelf pixels during XMoveWindow. */
-    int x = bx, y = by - HIDE_SKIRT_PX, w = bw;
+    /* Capture all the way to the bottom of the overlay window.  The extra
+     * rows are used (screen-aligned) as the background under the shelf while
+     * it slides down, so the anti-aliased fringe never samples stale pixels. */
+    int x = bx, y = by, w = bw;
     int h = (g.win_h - y > 0) ? (g.win_h - y) : 0;
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
@@ -706,36 +699,17 @@ static void build_shelf_mask(void)
     fill_round_rect_mask(x, y, w, h, r);
 }
 
-/* Clip the visible and input shapes to the rounded shelf silhouette (or,
- * during the hide slide, a rectangle with a small background skirt above the
- * shelf so rows uncovered by XMoveWindow do not ghost).  Hover uses the tight
- * shape built by apply_hover_shapes() instead.  The shelf's rounded corners
- * let the real desktop show through live, even without a compositor.
- * The window background pixmap is the back buffer, which means areas newly
- * exposed by a shape change are filled from the freshly rendered frame rather
- * than flashing black. */
-static void apply_shape_common(int skirt_top)
+/* Clip the visible and input shapes to the rounded shelf silhouette.  Hover
+ * uses the tight shape built by apply_hover_shapes() instead.  The shelf's
+ * rounded corners let the real desktop show through live, even without a
+ * compositor.  The window background pixmap is the back buffer, which means
+ * areas newly exposed by a shape change are filled from the freshly rendered
+ * frame rather than flashing black. */
+static void apply_shape_common(void)
 {
     build_shelf_mask();
     XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
-    if (skirt_top == 0) {
-        XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
-    } else {
-        int bx, by, bw, bh;
-        compute_box(g.shelf_w, &bx, &by, &bw, &bh);
-        if (skirt_top > 0) {
-            by -= skirt_top;
-            bh += skirt_top;
-        }
-        if (bx < 0) { bw += bx; bx = 0; }
-        if (by < 0) { bh += by; by = 0; }
-        if (bx + bw > g.win_w) bw = g.win_w - bx;
-        if (by + bh > g.win_h) bh = g.win_h - by;
-        if (bw < 1) bw = 1;
-        if (bh < 1) bh = 1;
-        XRectangle box = {(short)bx, (short)by, (unsigned short)bw, (unsigned short)bh};
-        XShapeCombineRectangles(g.dpy, g.win, ShapeBounding, 0, 0, &box, 1, ShapeSet, Unsorted);
-    }
+    XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
 }
 
 static void mask_add_rect(XRectangle *r, int x, int y, int w, int h)
@@ -911,7 +885,7 @@ void render_apply_shape(int hover_bounding)
 {
     /* Hover shapes are tight and updated per frame by present_frame(). */
     (void)hover_bounding;
-    apply_shape_common(0);
+    apply_shape_common();
 }
 
 static void apply_hover_shapes(void)
@@ -941,33 +915,29 @@ static void apply_hover_shapes(void)
 static int s_idle_box_valid;
 static int s_idle_bx, s_idle_by, s_idle_bw, s_idle_bh;
 
-static void idle_box_now(int skirt_top, int *bx, int *by, int *bw, int *bh)
+static void idle_box_now(int *bx, int *by, int *bw, int *bh)
 {
     compute_box(g.shelf_w, bx, by, bw, bh);
-    if (skirt_top > 0) {
-        *by -= skirt_top;
-        *bh += skirt_top;
-    }
     if (*bx < 0) { *bw += *bx; *bx = 0; }
     if (*by < 0) { *bh += *by; *by = 0; }
     if (*bx + *bw > g.win_w) *bw = g.win_w - *bx;
     if (*by + *bh > g.win_h) *bh = g.win_h - *by;
 }
 
-static void mark_idle_box_current(int skirt_top)
+static void mark_idle_box_current(void)
 {
-    idle_box_now(skirt_top, &s_idle_bx, &s_idle_by, &s_idle_bw, &s_idle_bh);
+    idle_box_now(&s_idle_bx, &s_idle_by, &s_idle_bw, &s_idle_bh);
     s_idle_box_valid = 1;
 }
 
-static void apply_idle_shape_cached(int skirt_top)
+static void apply_idle_shape_cached(void)
 {
     int bx, by, bw, bh;
-    idle_box_now(skirt_top, &bx, &by, &bw, &bh);
+    idle_box_now(&bx, &by, &bw, &bh);
     if (s_idle_box_valid && bx == s_idle_bx && by == s_idle_by &&
         bw == s_idle_bw && bh == s_idle_bh)
         return;
-    apply_shape_common(skirt_top);
+    apply_shape_common();
     s_idle_bx = bx;
     s_idle_by = by;
     s_idle_bw = bw;
@@ -1498,8 +1468,6 @@ void render_frame(double now)
      * fixed to the screen (the window moves, not the world behind it). */
     int slide = (g.cfg.auto_hide && g.hide_pos > 0.0)
                     ? (int)lround(g.hide_pos) : 0;
-    int hide_slide = g.cfg.auto_hide && g.hide_target > 0.5 &&
-                     g.hide_pos < g.hidden_offset - 0.01;
     if (hover_bg_used) {
         /* While hovering (or while the overlay collapses), replay the live
          * screen capture taken at hover-enter time so lifted icons, the
@@ -1522,10 +1490,9 @@ void render_frame(double now)
      * A clean full-window capture already contains that screen content at the
      * right position, so don't paste the resting slice over it while sliding. */
     if (g.idle_bg && !(hover_bg_used && g.hover_bg_clean && slide != 0)) {
-        if (!s_render_hover || hide_slide) {
-            /* Idle/hide frames keep the whole captured slice screen-aligned.
-             * The rows above the shelf are filled when the hide skirt opens
-             * and while the whole window slides down. */
+        if (!s_render_hover) {
+            /* Idle/hide frames keep the whole captured slice screen-aligned
+             * while the window slides down. */
             cairo_set_source_surface(cr, g.idle_bg, g.idle_bg_x,
                                      g.idle_bg_y - slide);
             cairo_rectangle(cr, g.idle_bg_x, g.idle_bg_y - slide,
@@ -1604,10 +1571,6 @@ static void present_frame(int want_hover, double now)
     layout_update_right_items();
     tray_sync_positions();
 
-    int hide_slide = g.cfg.auto_hide && g.hide_target > 0.5 &&
-                     g.hide_pos < g.hidden_offset - 0.01;
-    int skirt = hide_slide ? HIDE_SKIRT_PX : 0;
-
     if (want_hover) {
         s_render_hover = 1;
         render_frame(now);
@@ -1620,12 +1583,11 @@ static void present_frame(int want_hover, double now)
         copy_to_window();
     } else if (g.shape_hover) {
         if (g.cfg.auto_hide && g.hide_target > 0.5) {
-            /* The dock is sliding away: trim to the shelf box (plus a small
-             * background skirt) first and render a clean idle frame, so no
-             * stale hover backdrop or exposed shelf corners can ghost while
-             * the window slides down. */
-            apply_shape_common(skirt);
-            mark_idle_box_current(skirt);
+            /* The dock is sliding away: trim to the rounded shelf shape first
+             * and render a clean idle frame, so no stale hover backdrop or
+             * exposed shelf corners can ghost while the window slides down. */
+            apply_shape_common();
+            mark_idle_box_current();
             g.shape_hover = 0;
             ensure_idle_bg();
             s_render_hover = 0;
@@ -1637,14 +1599,14 @@ static void present_frame(int want_hover, double now)
             s_render_hover = 1;
             render_frame(now);
             copy_to_window();
-            apply_shape_common(0);
-            mark_idle_box_current(0);
+            apply_shape_common();
+            mark_idle_box_current();
             g.shape_hover = 0;
         }
     } else {
         s_render_hover = 0;
         render_frame(now);
-        apply_idle_shape_cached(skirt);
+        apply_idle_shape_cached();
         copy_to_window();
     }
 
