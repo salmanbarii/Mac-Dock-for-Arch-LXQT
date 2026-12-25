@@ -819,8 +819,7 @@ static void handle_event(XEvent *ev)
                 ev->xproperty.atom == g.a_net_current_desktop) {
                 int dummy = 0;
                 apps_sync_windows(&dummy);
-                if (g.hide_target > 0.5 || g.hide_pos > 0.01)
-                    trigger_raise();
+                trigger_raise();
                 if (dock_not_hidden())
                     dock_raise();
                 kick_animation();
@@ -843,12 +842,12 @@ static void handle_event(XEvent *ev)
 
     case MapNotify:
         /* New windows can cover the input-only bottom trigger strip or stack
-         * above the dock.  Keep the trigger on top while hidden and re-raise
-         * the dock above newly mapped/fullscreen/always-on-top windows. */
+         * above the dock.  Keep the trigger on top too, even while the dock is
+         * visible, so resting the pointer on the bottom edge never starts a
+         * hide/reveal bounce.  Re-raise the dock above newly mapped/
+         * fullscreen/always-on-top windows. */
         if (ev->xmap.window != g.win && ev->xmap.window != g.trigger_win) {
-            if (g.cfg.auto_hide &&
-                (g.hide_target > 0.5 || g.hide_pos > 0.01))
-                trigger_raise();
+            trigger_raise();
             if (dock_not_hidden())
                 dock_raise();
         }
@@ -857,9 +856,7 @@ static void handle_event(XEvent *ev)
     case ConfigureNotify:
         if (ev->xconfigure.event == g.root && ev->xconfigure.window != g.root &&
             ev->xconfigure.window != g.win && ev->xconfigure.window != g.trigger_win) {
-            if (g.cfg.auto_hide &&
-                (g.hide_target > 0.5 || g.hide_pos > 0.01))
-                trigger_raise();
+            trigger_raise();
             if (dock_not_hidden())
                 dock_raise();
         }

@@ -161,8 +161,9 @@ run manually (or appended to `~/.cache/macdock.log` from autostart).
 
 At startup the dock shows for about 1.25 s and then slides away automatically.
 The bottom-edge trigger strip is input-only and click-through, and is kept
-above newly mapped windows while the dock is hidden. If you prefer the dock
-always visible, set `auto_hide=0` in the config.
+above newly mapped windows at all times so resting the pointer on the bottom
+edge never starts a hide/reveal bounce. If you prefer the dock always visible,
+set `auto_hide=0` in the config.
 
 Other running windows that are not pinned appear between the pinned apps and
 the divider. Pin an app permanently by adding its `.desktop` filename to
