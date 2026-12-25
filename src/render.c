@@ -789,18 +789,6 @@ static int collect_hover_icon_rects(XRectangle *rects, int max)
     return n;
 }
 
-static int collect_hover_tooltip_rect(XRectangle *r)
-{
-    double tx, ty, tw, th;
-    if (!tooltip_geometry(&tx, &ty, &tw, &th))
-        return 0;
-    int x0 = (int)floor(tx);
-    int y0 = (int)floor(ty);
-    mask_add_rect(r, x0, y0, (int)ceil(tx + tw) - x0,
-                  (int)ceil(ty + th) - y0);
-    return r->width > 0 && r->height > 0;
-}
-
 static void fill_mask_rects(const XRectangle *rects, int n)
 {
     if (n <= 0)
@@ -809,6 +797,119 @@ static void fill_mask_rects(const XRectangle *rects, int n)
     for (int i = 0; i < n; i++) {
         XFillRectangle(g.dpy, g.mask, g.mask_gc, rects[i].x, rects[i].y,
                        rects[i].width, rects[i].height);
+    }
+}
+
+/*
+ * Add only the opaque pixels of a lifted icon above the shelf to the bounding
+ * mask.  Using the icon's alpha silhouette instead of its rectangular bounds
+ * lets the live desktop keep animating through transparent icon corners
+ * while still preserving the anti-aliased edge over the hover capture.
+ */
+static void fill_icon_silhouette(const App *a)
+{
+    if (!a->icon || a->size < 1.0)
+        return;
+    double bottom = app_bottom_for(a, a->size, a->bounce);
+    double top = bottom - a->size;
+    double left = a->cx - a->size * 0.5;
+    int y0 = (int)floor(top);
+    int y1 = (int)ceil(bottom);
+    if (y0 < 0) y0 = 0;
+    if (y1 > g.shelf_y) y1 = g.shelf_y;
+    if (y1 > g.win_h) y1 = g.win_h;
+    int x0 = (int)floor(left);
+    int x1 = (int)ceil(left + a->size);
+    if (x0 < 0) x0 = 0;
+    if (x1 > g.win_w) x1 = g.win_w;
+    if (y0 >= y1 || x0 >= x1)
+        return;
+
+    if (cairo_image_surface_get_format(a->icon) != CAIRO_FORMAT_ARGB32) {
+        XFillRectangle(g.dpy, g.mask, g.mask_gc, x0, y0,
+                       (unsigned)(x1 - x0), (unsigned)(y1 - y0));
+        return;
+    }
+    int iw = cairo_image_surface_get_width(a->icon);
+    int ih = cairo_image_surface_get_height(a->icon);
+    if (iw <= 0 || ih <= 0)
+        return;
+    cairo_surface_flush(a->icon);
+    const unsigned char *data = cairo_image_surface_get_data(a->icon);
+    int stride = cairo_image_surface_get_stride(a->icon);
+    if (!data)
+        return;
+
+    for (int y = y0; y < y1; y++) {
+        double sy = ((y + 0.5) - top) * (double)ih / a->size;
+        int iy = (int)floor(sy);
+        if (iy < 0) iy = 0;
+        if (iy >= ih) iy = ih - 1;
+        const uint32_t *row = (const uint32_t *)(data + (size_t)iy * stride);
+        int run = -1;
+        for (int x = x0; x <= x1; x++) {
+            int opaque = 0;
+            if (x < x1) {
+                double sx = ((x + 0.5) - left) * (double)iw / a->size;
+                int ix = (int)floor(sx);
+                if (ix >= 0 && ix < iw)
+                    opaque = ((row[ix] >> 24) & 0xff) > 8;
+            }
+            if (opaque && run < 0) {
+                run = x;
+            } else if (!opaque && run >= 0) {
+                XFillRectangle(g.dpy, g.mask, g.mask_gc, run, y,
+                               (unsigned)(x - run), 1);
+                run = -1;
+            }
+        }
+    }
+}
+
+/* Same idea for the tooltip pill: clip the bounding shape to its rendered
+ * alpha silhouette so the desktop behind the transparent corners stays live. */
+static void fill_tooltip_silhouette(double tx, double ty)
+{
+    if (!g.tip_surf ||
+        cairo_image_surface_get_format(g.tip_surf) != CAIRO_FORMAT_ARGB32)
+        return;
+    int W = cairo_image_surface_get_width(g.tip_surf);
+    int H = cairo_image_surface_get_height(g.tip_surf);
+    if (W <= 0 || H <= 0)
+        return;
+    cairo_surface_flush(g.tip_surf);
+    const unsigned char *data = cairo_image_surface_get_data(g.tip_surf);
+    int stride = cairo_image_surface_get_stride(g.tip_surf);
+    if (!data)
+        return;
+    int ox = (int)floor(tx);
+    int oy = (int)floor(ty);
+    for (int y = 0; y < H; y++) {
+        int wy = oy + y;
+        if (wy < 0 || wy >= g.win_h)
+            continue;
+        const uint32_t *row = (const uint32_t *)(data + (size_t)y * stride);
+        int run = -1;
+        for (int x = 0; x <= W; x++) {
+            int opaque = 0;
+            if (x < W) {
+                int wx = ox + x;
+                if (wx >= 0 && wx < g.win_w)
+                    opaque = ((row[x] >> 24) & 0xff) > 8;
+            }
+            if (opaque && run < 0) {
+                run = x;
+            } else if (!opaque && run >= 0) {
+                int wx0 = ox + run;
+                int wx1 = ox + x;
+                if (wx0 < 0) wx0 = 0;
+                if (wx1 > g.win_w) wx1 = g.win_w;
+                if (wx1 > wx0)
+                    XFillRectangle(g.dpy, g.mask, g.mask_gc, wx0, wy,
+                                   (unsigned)(wx1 - wx0), 1);
+                run = -1;
+            }
+        }
     }
 }
 
@@ -836,9 +937,14 @@ static void apply_hover_shapes(void)
     fill_mask_rects(icons, ni);
     XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
 
-    XRectangle tip;
-    if (collect_hover_tooltip_rect(&tip))
-        fill_mask_rects(&tip, 1);
+    /* Bounding shape: shelf silhouette plus the actual alpha silhouettes of
+     * lifted icons and the tooltip, so transparent corners stay live. */
+    build_shelf_mask();
+    for (int i = 0; i < g.napps; i++)
+        fill_icon_silhouette(g.apps[i]);
+    double tx, ty, tw, th;
+    if (tooltip_geometry(&tx, &ty, &tw, &th))
+        fill_tooltip_silhouette(tx, ty);
     XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
 }
 
