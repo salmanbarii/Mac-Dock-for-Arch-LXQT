@@ -819,6 +819,19 @@ static void hover_begin(double x)
             return;
     }
     g.hover_x = x;
+    if (g.cfg.auto_hide && g.hide_target < 0.5 &&
+        (int)lround(g.hide_pos) > 0) {
+        /* The dock is still sliding up.  Don't magnify or show a tooltip yet:
+         * a pointer resting in the bottom trigger strip is briefly crossed by
+         * the rising shelf, and starting hover there makes the tooltip flash
+         * in and collapse again once the shelf settles above the pointer.
+         * Remember the pending hover and start it once the window reaches its
+         * resting position (the spring tail below one pixel can finish
+         * invisibly while hover is already running). */
+        g.hover_pending = 1;
+        kick_animation();
+        return;
+    }
     if (!g.hover_active) {
         /* While the idle shape only covers the small shelf box, everything
          * else in the dock window area is not drawn by us, so XGetImage
@@ -871,12 +884,13 @@ static void maybe_finish_hover_pending(void)
     unsigned int mask = 0;
     if (!XQueryPointer(g.dpy, g.root, &rr, &top, &rx, &ry, &wx, &wy, &mask))
         return;
+    int at_rest = (int)lround(g.hide_pos) == 0;
     if (top != g.win) {
         /* Once the slide has settled without the pointer on the shelf, stop
          * polling; a later Enter/Motion event will start hover normally.  If
          * the pointer left the bottom edge during the reveal and never landed
          * on the shelf, slide back down after the usual grace period. */
-        if (g.hide_pos <= 0.02) {
+        if (at_rest) {
             g.hover_pending = 0;
             if (!g.pointer_in_trigger)
                 schedule_hide_in(0.18);
@@ -893,11 +907,12 @@ static void maybe_finish_hover_pending(void)
     double sx = (g.sw - g.shelf_w) * 0.5;
     if (px >= sx && px <= sx + g.shelf_w &&
         py >= g.shelf_y && py <= g.shelf_y + g.cfg.shelf_height) {
-        /* The rising shelf is already under the pointer: start magnifying
-         * immediately, without waiting for the slide to finish. */
+        /* The shelf is under the pointer: start magnifying as soon as the
+         * window reaches its resting offset (hover_begin defers it while the
+         * window is still moving). */
         g.hover_pending = 0;
         hover_begin(px);
-    } else if (g.hide_pos <= 0.02) {
+    } else if (at_rest) {
         g.hover_pending = 0;
     }
 }
