@@ -769,7 +769,7 @@ static void mask_add_rect(XRectangle *r, int x, int y, int w, int h)
 static double app_bottom_for(const App *a, double size, double bounce);
 static int tooltip_geometry(double *x, double *y, double *w, double *h);
 
-static int collect_hover_overlay_rects(XRectangle *rects, int max)
+static int collect_hover_icon_rects(XRectangle *rects, int max)
 {
     int n = 0;
     for (int i = 0; i < g.napps && n < max; i++) {
@@ -786,14 +786,30 @@ static int collect_hover_overlay_rects(XRectangle *rects, int max)
         int y1 = (int)ceil(bottom) + 1;
         mask_add_rect(&rects[n++], x0, y0, x1 - x0, y1 - y0);
     }
-    double tx, ty, tw, th;
-    if (n < max && tooltip_geometry(&tx, &ty, &tw, &th)) {
-        int x0 = (int)floor(tx);
-        int y0 = (int)floor(ty);
-        mask_add_rect(&rects[n++], x0, y0, (int)ceil(tx + tw) - x0,
-                      (int)ceil(ty + th) - y0);
-    }
     return n;
+}
+
+static int collect_hover_tooltip_rect(XRectangle *r)
+{
+    double tx, ty, tw, th;
+    if (!tooltip_geometry(&tx, &ty, &tw, &th))
+        return 0;
+    int x0 = (int)floor(tx);
+    int y0 = (int)floor(ty);
+    mask_add_rect(r, x0, y0, (int)ceil(tx + tw) - x0,
+                  (int)ceil(ty + th) - y0);
+    return r->width > 0 && r->height > 0;
+}
+
+static void fill_mask_rects(const XRectangle *rects, int n)
+{
+    if (n <= 0)
+        return;
+    XSetForeground(g.dpy, g.mask_gc, 1);
+    for (int i = 0; i < n; i++) {
+        XFillRectangle(g.dpy, g.mask, g.mask_gc, rects[i].x, rects[i].y,
+                       rects[i].width, rects[i].height);
+    }
 }
 
 void render_apply_shape(int hover_bounding)
@@ -812,18 +828,17 @@ void render_apply_shape(int hover_bounding)
 static void apply_hover_shapes(void)
 {
     build_shelf_mask();
-    /* Input still only responds on the shelf silhouette itself. */
+    /* Lifted icons are part of the input region too, so moving the pointer up
+     * onto a magnified icon keeps hover alive and lets clicks reach the icon
+     * instead of falling through to the window behind the dock. */
+    XRectangle icons[96];
+    int ni = collect_hover_icon_rects(icons, 96);
+    fill_mask_rects(icons, ni);
     XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
 
-    XRectangle rects[96];
-    int nr = collect_hover_overlay_rects(rects, 96);
-    if (nr > 0) {
-        XSetForeground(g.dpy, g.mask_gc, 1);
-        for (int i = 0; i < nr; i++) {
-            XFillRectangle(g.dpy, g.mask, g.mask_gc, rects[i].x, rects[i].y,
-                           rects[i].width, rects[i].height);
-        }
-    }
+    XRectangle tip;
+    if (collect_hover_tooltip_rect(&tip))
+        fill_mask_rects(&tip, 1);
     XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
 }
 
