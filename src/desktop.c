@@ -594,8 +594,10 @@ static void app_remove_at(int idx)
     for (int i = idx; i < g.napps - 1; i++)
         g.apps[i] = g.apps[i + 1];
     g.napps--;
-    if (g.hover_app >= g.napps)
+    if (g.hover_app == idx)
         g.hover_app = -1;
+    else if (g.hover_app > idx)
+        g.hover_app--;
 }
 
 App *app_create_launcher(void)
