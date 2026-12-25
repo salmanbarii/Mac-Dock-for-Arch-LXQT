@@ -123,6 +123,7 @@ void atoms_init(void)
     INTERN(a_net_wm_desktop, "_NET_WM_DESKTOP");
     INTERN(a_net_wm_state_modal, "_NET_WM_STATE_MODAL");
     INTERN(a_net_wm_state_attached, "_NET_WM_STATE_ATTACHED");
+    INTERN(a_wm_state, "WM_STATE");
 
     char tray_name[64];
     snprintf(tray_name, sizeof(tray_name), "_NET_SYSTEM_TRAY_S%d", g.screen);
@@ -384,16 +385,18 @@ static void tray_reset_positions(void)
     }
 }
 
-static int dock_tray_window(Window w)
-{
-    if (!g.tray_owned || !w || w == g.win)
-        return 0;
-    for (int i = 0; i < g.ntray; i++)
-        if (g.tray_wins[i] == w)
-            return 0;
-    if (g.ntray >= MAX_TRAY_ICONS)
-        return 0;
+#define MAX_PENDING_TRAY 8
 
+typedef struct PendingTray {
+    Window win;
+    double deadline;
+} PendingTray;
+
+static PendingTray s_pending_tray[MAX_PENDING_TRAY];
+static int s_npending_tray;
+
+static int tray_icon_depth_ok(Window w)
+{
     /* Some clients use 32-bit icon windows.  Reparenting those into a 24-bit
      * parent is not allowed by X11, so politely ignore them. */
     XWindowAttributes wa;
@@ -407,6 +410,111 @@ static int dock_tray_window(Window w)
         }
         return 0;
     }
+    return 1;
+}
+
+static int pending_tray_index(Window w)
+{
+    for (int i = 0; i < s_npending_tray; i++)
+        if (s_pending_tray[i].win == w)
+            return i;
+    return -1;
+}
+
+static void pending_tray_remove_at(int idx)
+{
+    if (idx < 0 || idx >= s_npending_tray)
+        return;
+    for (int i = idx; i < s_npending_tray - 1; i++)
+        s_pending_tray[i] = s_pending_tray[i + 1];
+    s_npending_tray--;
+}
+
+static void pending_tray_clear(void)
+{
+    s_npending_tray = 0;
+}
+
+static int tray_window_wm_managed(Window w)
+{
+    XWindowAttributes wa;
+    if (!XGetWindowAttributes(g.dpy, w, &wa))
+        return 0;
+    if (wa.override_redirect)
+        return 0;
+
+    int wm_state = -1;
+    Atom actual = None;
+    int format = 0;
+    unsigned long n = 0, after = 0;
+    unsigned char *data = NULL;
+    if (XGetWindowProperty(g.dpy, w, g.a_wm_state, 0, 2, False, g.a_wm_state,
+                           &actual, &format, &n, &after, &data) == Success &&
+        data) {
+        if (format == 32 && n >= 1)
+            wm_state = (int)(*(unsigned long *)data);
+        XFree(data);
+    }
+    if (wm_state == 1 || wm_state == 3) /* Normal or Iconic */
+        return 1;
+    if (wm_state == 0) /* Withdrawn */
+        return 0;
+
+    /* No WM_STATE yet: a window caught halfway through WM reparenting is
+     * already inside the window manager's frame. */
+    Window root_ret = None, parent = None, *children = NULL;
+    unsigned int nchildren = 0;
+    if (XQueryTree(g.dpy, w, &root_ret, &parent, &children, &nchildren)) {
+        if (children)
+            XFree(children);
+        return parent != None && parent != g.root;
+    }
+    return 0;
+}
+
+static int tray_window_withdrawn(Window w)
+{
+    XWindowAttributes wa;
+    if (!XGetWindowAttributes(g.dpy, w, &wa))
+        return 1; /* gone; dock_tray_now will ignore it */
+    if (wa.map_state != IsUnmapped)
+        return 0;
+
+    Window root_ret = None, parent = None, *children = NULL;
+    unsigned int nchildren = 0;
+    if (!XQueryTree(g.dpy, w, &root_ret, &parent, &children, &nchildren))
+        return 0;
+    if (children)
+        XFree(children);
+    if (parent != g.root)
+        return 0;
+
+    int wm_state = -1;
+    Atom actual = None;
+    int format = 0;
+    unsigned long n = 0, after = 0;
+    unsigned char *data = NULL;
+    if (XGetWindowProperty(g.dpy, w, g.a_wm_state, 0, 2, False, g.a_wm_state,
+                           &actual, &format, &n, &after, &data) == Success &&
+        data) {
+        if (format == 32 && n >= 1)
+            wm_state = (int)(*(unsigned long *)data);
+        XFree(data);
+    }
+    return wm_state <= 0; /* Withdrawn or no WM_STATE */
+}
+
+static int dock_tray_now(Window w)
+{
+    if (!g.tray_owned || !w || w == g.win)
+        return 0;
+    for (int i = 0; i < g.ntray; i++)
+        if (g.tray_wins[i] == w)
+            return 0;
+    if (g.ntray >= MAX_TRAY_ICONS)
+        return 0;
+    if (!tray_icon_depth_ok(w))
+        return 0;
 
     int ti = g.ntray;
     g.tray_wins[ti] = w;
@@ -424,6 +532,58 @@ static int dock_tray_window(Window w)
     layout_update_right_items();
     tray_sync_positions_now();
     kick_all_from_main();
+    return 1;
+}
+
+static void pending_tray_progress(void)
+{
+    if (s_npending_tray <= 0)
+        return;
+    double now = mono_now();
+    for (int i = 0; i < s_npending_tray;) {
+        Window w = s_pending_tray[i].win;
+        if (!tray_window_withdrawn(w) && now < s_pending_tray[i].deadline) {
+            i++;
+            continue;
+        }
+        pending_tray_remove_at(i);
+        dock_tray_now(w);
+    }
+}
+
+/*
+ * A tray client may have mapped its window before sending the dock request,
+ * in which case the window manager is already managing it.  Reparenting a
+ * managed window behind the WM's back makes the WM unmap it (or steal it back
+ * to the root) a few milliseconds later.  Withdraw it cleanly first and dock
+ * it once the WM has forgotten about it.
+ */
+static int dock_tray_window(Window w)
+{
+    if (!g.tray_owned || !w || w == g.win)
+        return 0;
+    for (int i = 0; i < g.ntray; i++)
+        if (g.tray_wins[i] == w)
+            return 0;
+    if (pending_tray_index(w) >= 0)
+        return 0;
+    if (g.ntray + s_npending_tray >= MAX_TRAY_ICONS)
+        return 0;
+    if (!tray_icon_depth_ok(w))
+        return 0;
+
+    if (!tray_window_wm_managed(w))
+        return dock_tray_now(w);
+
+    if (s_npending_tray >= MAX_PENDING_TRAY)
+        return 0;
+    int pi = s_npending_tray++;
+    s_pending_tray[pi].win = w;
+    s_pending_tray[pi].deadline = mono_now() + 0.20;
+
+    XSelectInput(g.dpy, w, StructureNotifyMask | PropertyChangeMask);
+    XWithdrawWindow(g.dpy, w, g.screen);
+    XFlush(g.dpy);
     return 1;
 }
 
@@ -451,6 +611,7 @@ static void tray_remove(Window w, int destroyed)
 
 void tray_shutdown(void)
 {
+    pending_tray_clear();
     if (!g.tray_owned)
         return;
     for (int i = 0; i < g.ntray; i++) {
@@ -893,6 +1054,10 @@ static void handle_event(XEvent *ev)
         break;
 
     case PropertyNotify:
+        if (pending_tray_index(ev->xproperty.window) >= 0) {
+            pending_tray_progress();
+            break;
+        }
         if (ev->xproperty.window == g.root) {
             if (ev->xproperty.atom == g.a_net_client_list ||
                 ev->xproperty.atom == g.a_net_active_window ||
@@ -945,18 +1110,42 @@ static void handle_event(XEvent *ev)
         }
         break;
 
-    case DestroyNotify:
+    case DestroyNotify: {
+        int pi = pending_tray_index(ev->xdestroywindow.window);
+        if (pi >= 0)
+            pending_tray_remove_at(pi);
         if (ev->xdestroywindow.window != g.win)
             tray_remove(ev->xdestroywindow.window, 1);
         break;
+    }
 
     case ReparentNotify:
-        if (ev->xreparent.window != g.win && ev->xreparent.parent != g.win)
-            tray_remove(ev->xreparent.window, 0);
+        if (pending_tray_index(ev->xreparent.window) >= 0) {
+            pending_tray_progress();
+            break;
+        }
+        if (ev->xreparent.window != g.win && ev->xreparent.parent != g.win) {
+            /* During a tray withdrawal the WM reparents the icon through the
+             * root window before it is docked; by the time an older event is
+             * dequeued the icon may already be our child again, so check its
+             * current parent before treating it as having left the shelf. */
+            Window rr = None, parent = None, *children = NULL;
+            unsigned int nchildren = 0;
+            int gone = 1;
+            if (XQueryTree(g.dpy, ev->xreparent.window, &rr, &parent,
+                           &children, &nchildren)) {
+                if (children)
+                    XFree(children);
+                gone = parent != g.win;
+            }
+            if (gone)
+                tray_remove(ev->xreparent.window, 0);
+        }
         break;
 
     case SelectionClear:
         if (ev->xselectionclear.selection == g.a_net_system_tray_s) {
+            pending_tray_clear();
             g.tray_owned = 0;
             g.ntray = 0;
             layout_update_right_items();
@@ -1215,6 +1404,7 @@ int main(int argc, char **argv)
         if (!g.animating)
             next_tick = 0.0;
         maybe_finish_hover_pending();
+        pending_tray_progress();
 
         clock_refresh_if_needed();
         XFlush(g.dpy);
@@ -1246,6 +1436,8 @@ int main(int argc, char **argv)
             if (timeout < 0 || ms < timeout)
                 timeout = ms;
         }
+        if (s_npending_tray > 0 && (timeout < 0 || timeout > 10))
+            timeout = 10;
 
         struct pollfd pfd;
         pfd.fd = ConnectionNumber(g.dpy);

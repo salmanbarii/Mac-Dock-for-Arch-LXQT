@@ -169,6 +169,7 @@ typedef struct Dock {
     Atom a_net_current_desktop, a_net_wm_desktop;
     Atom a_net_wm_state_modal;
     Atom a_net_wm_state_attached;
+    Atom a_wm_state;
 
     /* geometry */
     int sw, sh;             /* screen size in pixels                        */
