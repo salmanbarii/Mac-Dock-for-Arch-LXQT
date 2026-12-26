@@ -19,6 +19,14 @@
 #define SHELF_RADIUS 26.0
 
 static int s_render_hover; /* whether the frame currently being built is in hover mode */
+/* Grow-only hover bounding mask.  Updating a tight ShapeBounding silhouette on
+ * every animation tick makes the X server expose the dock's whole bounding box
+ * on overlapping windows, which flash black while they repaint.  Accumulating
+ * the silhouettes into a union that only grows during a hover session avoids
+ * uncovering the window behind until the overlay collapses. */
+static Pixmap s_hover_union;
+static GC s_hover_union_gc;
+static int s_hover_union_active;
 
 /* ------------------------------------------------------------------ */
 /* Small drawing helpers                                              */
@@ -707,6 +715,7 @@ static void build_shelf_mask(void)
  * frame rather than flashing black. */
 static void apply_shape_common(void)
 {
+    s_hover_union_active = 0;
     build_shelf_mask();
     XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
     XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
@@ -900,14 +909,34 @@ static void apply_hover_shapes(void)
     XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
 
     /* Bounding shape: shelf silhouette plus the actual alpha silhouettes of
-     * lifted icons and the tooltip, so transparent corners stay live. */
+     * lifted icons and the tooltip, accumulated into a grow-only union for
+     * the hover session so animated silhouettes never shrink the shape and
+     * uncover the window behind (which makes slow-repainting windows flash
+     * black). */
     build_shelf_mask();
     for (int i = 0; i < g.napps; i++)
         fill_icon_silhouette(g.apps[i]);
     double tx, ty, tw, th;
     if (tooltip_geometry(&tx, &ty, &tw, &th))
         fill_tooltip_silhouette(tx, ty);
-    XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
+    if (!s_hover_union || !s_hover_union_gc) {
+        s_hover_union = XCreatePixmap(g.dpy, g.win, (unsigned)g.win_w,
+                                      (unsigned)g.win_h, 1);
+        s_hover_union_gc = XCreateGC(g.dpy, s_hover_union, 0, NULL);
+        XSetFunction(g.dpy, s_hover_union_gc, GXor);
+        XSetForeground(g.dpy, s_hover_union_gc, 1);
+        XSetBackground(g.dpy, s_hover_union_gc, 0);
+    }
+    if (!s_hover_union_active) {
+        XSetForeground(g.dpy, g.mask_gc, 0);
+        XFillRectangle(g.dpy, s_hover_union, g.mask_gc, 0, 0,
+                       (unsigned)g.win_w, (unsigned)g.win_h);
+        s_hover_union_active = 1;
+    }
+    XCopyArea(g.dpy, g.mask, s_hover_union, s_hover_union_gc, 0, 0,
+              (unsigned)g.win_w, (unsigned)g.win_h, 0, 0);
+    XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, s_hover_union,
+                      ShapeSet);
 }
 
 /* Cache the last idle bounding box so unchanged frames do not poke the X
@@ -1863,6 +1892,9 @@ void render_snap_to_idle(void)
 
 void cache_free(void)
 {
+    if (s_hover_union) { XFreePixmap(g.dpy, s_hover_union); s_hover_union = 0; }
+    if (s_hover_union_gc) { XFreeGC(g.dpy, s_hover_union_gc); s_hover_union_gc = NULL; }
+    s_hover_union_active = 0;
     if (g.shelf_surf) { cairo_surface_destroy(g.shelf_surf); g.shelf_surf = NULL; }
     if (g.idle_bg) { cairo_surface_destroy(g.idle_bg); g.idle_bg = NULL; }
     backdrop_free_hover();
