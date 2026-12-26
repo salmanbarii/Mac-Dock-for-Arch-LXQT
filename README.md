@@ -23,10 +23,12 @@ that strip into a floating glass shelf in the middle of the bottom edge:
   click Trash), or after the pointer leaves the shelf, the dock snaps back to
   its resting layout and smoothly slides down off-screen. Move the cursor to
   the bottom edge of the screen (the old shelf gap) and it rises back up with
-  the same spring animation. Magnification and tooltips respond the moment the
-  cursor touches the rising shelf — they do not wait for the slide to finish.
-  The dock stays up while the cursor is on the bottom edge, the shelf, or a
-  tray icon, and slides away again when you leave.
+  the same spring animation. Hover magnification and tooltips start once the
+  rising shelf reaches its resting position, so a cursor resting in the bottom
+  edge strip does not flash a tooltip in and collapse it again; moving onto
+  the shelf during the slide starts hover as soon as it lands. The dock stays
+  up while the cursor is on the bottom edge, the shelf, or a tray icon, and
+  slides away again when you leave.
 - **Live rounded corners** — the glass shelf is drawn as an anti-aliased
   Cairo surface with a 2 px transparent margin, and while idle the X bounding
   shape follows the rounded shelf silhouette itself. The real desktop shows
@@ -44,6 +46,9 @@ that strip into a floating glass shelf in the middle of the bottom edge:
 - **Tight hover shape** — while hovering, only the shelf, the opaque lifted-icon
   silhouettes and the tooltip are drawn by the dock; the rest of the desktop
   keeps animating and stays click-through, and lifted icons remain clickable.
+  During layout animation the hover shape only grows, then tightens to the
+  exact silhouette once the icons settle, so the window below never flashes
+  black while it repaints.
 - **Running indicators** — running apps get a soft dot under the icon; the
   active app's dot is brighter and larger. With `auto_hide=0`, launching an app
   also plays a short two-hop Dock bounce.
@@ -252,24 +257,34 @@ Rendering details worth knowing:
   The bounding shape expands only to the shelf silhouette plus the opaque
   alpha silhouettes of the lifted icons and the tooltip pill, so transparent
   corners and the rest of the desktop keep showing the live screen.
-- **No black flashes on shape changes:** the back buffer is the window
-  background pixmap. Frames are always rendered into it *before* the bounding
-  shape changes, so any newly exposed pixels (hover expansion, shelf growing
-  for a new app) are filled from the freshly rendered frame instead of the
-  window's background pixel. While hovering, the tight shape is recomputed
-  each frame for the shelf, lifted icons and tooltip; the lifted icons are also
-  in the input shape so the pointer can move up onto them without collapsing
-  hover. When collapsing after a normal hover, the overlay frame stays up until
-  the shape is trimmed; idle shape updates are cached so unchanged frames never
-  touch the shape extension.
+- **No black flashes over the window behind:** the back buffer is the window
+  background pixmap, and frames are rendered into it *before* the bounding
+  shape changes so newly exposed pixels of the dock itself come from the fresh
+  frame. Uncovering part of an X11 window below is different: the X server
+  exposes the dock's whole shape bounding box to that window, and slow
+  repainting clients (Electron/Chromium with a black window background) can
+  clear it to black for a frame before their next paint. To prevent that,
+  MacDock keeps server-side copies of the captured idle/hover background and
+  immediately paints the uncovered rectangles into the windows below the dock
+  (only below it in stacking order, clipped to their visible regions, and
+  skipped when a compositing manager owns `_NET_WM_CM_S*`). While the hover
+  layout is animating, the bounding shape accumulates a grow-only union of the
+  shelf, lifted-icon and tooltip silhouettes so it never shrinks and uncovers
+  the window behind; once settled it tightens to the exact silhouette with the
+  underlay in place. Lifted icons are also in the input shape so the pointer
+  can move up onto them without collapsing hover. Idle shape updates are
+  cached so unchanged frames never touch the shape extension.
 - **Auto-hide that cannot ghost:** clicking an app/launcher/trash calls
   `render_snap_to_idle()`, snapping icons, shelf width and tooltip to rest,
   trimming the overlay shape immediately and rendering a clean idle frame
   before the whole window slides away via `XMoveWindow`. The window keeps its
   rounded shelf shape throughout the slide and its background slice is drawn
   screen-aligned, so animated desktop content behind the shelf does not leave
-  a stale rectangular band or ghosted corners. A 127 px-tall shaped window
-  moves as one unit, so there is no per-frame shape clipping during the slide.
+  a stale rectangular band or ghosted corners. Each row uncovered by the move
+  (and the hover-shape trim before it) is also filled with the captured
+  background on the window below before the frame is flushed, avoiding black
+  bands while that window repaints. A 127 px-tall shaped window moves as one
+  unit, so there is no per-frame shape clipping during the slide.
   The
   bottom trigger is a tiny `InputOnly` window that is re-raised above newly
   mapped windows while the dock is hidden; pointer queries on the root prevent
@@ -320,7 +335,11 @@ Rendering details worth knowing:
   captured when the dock was hidden/unmapped. If content directly behind those
   border pixels changes while the dock stays visible, a thin 1 px fringe can
   lag until the next reveal or hover; the corners themselves show the live
-  desktop. Hover/tooltip overflow always uses a fresh capture.
+  desktop. Hover/tooltip overflow always uses a fresh capture. Without a
+  compositor the anti-black-flash underlay briefly paints that captured
+  background into the repainting window below before the application paints
+  over it; with a compositor it is skipped because redirected windows keep
+  their own contents.
 - With `auto_hide=1` the bottom `bottom_gap` pixels of the screen (5 px by
   default) belong to the input-only trigger strip, so clicks in that thin strip
   activate the dock instead of passing to a window below. Set `auto_hide=0` if
