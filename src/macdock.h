@@ -346,6 +346,7 @@ void render_apply_shape(int hover);
 void render_update_input_shape(void);
 void render_force_redraw(void);
 void render_snap_to_idle(void);
+void render_invalidate_underlay_cache(void);
 int hit_test_app(double x, double y);
 int hit_test_right(double x, double y);
 void render_update_hover_target(void);

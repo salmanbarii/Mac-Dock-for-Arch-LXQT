@@ -1005,6 +1005,13 @@ static void handle_button_press(XButtonEvent *ev)
 static void handle_event(XEvent *ev)
 {
     switch (ev->type) {
+    case UnmapNotify:
+    case CirculateNotify:
+    case CreateNotify:
+    case GravityNotify:
+        if (ev->xany.window != g.win && ev->xany.window != g.trigger_win)
+            render_invalidate_underlay_cache();
+        break;
     case Expose:
         if (ev->xexpose.count == 0)
             render_force_redraw();
@@ -1115,6 +1122,9 @@ static void handle_event(XEvent *ev)
          * hide/reveal bounce.  Re-raise the dock above newly mapped/
          * fullscreen/always-on-top windows, but not above popup menus,
          * tooltips or notifications. */
+        if (ev->xmap.window != g.win && ev->xmap.window != g.trigger_win) {
+            render_invalidate_underlay_cache();
+        }
         if (ev->xmap.window != g.win && ev->xmap.window != g.trigger_win &&
             !window_is_popup_overlay(ev->xmap.window)) {
             trigger_raise();
@@ -1124,6 +1134,9 @@ static void handle_event(XEvent *ev)
         break;
 
     case ConfigureNotify:
+        if (ev->xconfigure.window != g.win &&
+            ev->xconfigure.window != g.trigger_win)
+            render_invalidate_underlay_cache();
         if (ev->xconfigure.event == g.root && ev->xconfigure.window != g.root &&
             ev->xconfigure.window != g.win && ev->xconfigure.window != g.trigger_win &&
             !window_is_popup_overlay(ev->xconfigure.window)) {
@@ -1134,6 +1147,9 @@ static void handle_event(XEvent *ev)
         break;
 
     case DestroyNotify: {
+        if (ev->xdestroywindow.window != g.win &&
+            ev->xdestroywindow.window != g.trigger_win)
+            render_invalidate_underlay_cache();
         int pi = pending_tray_index(ev->xdestroywindow.window);
         if (pi >= 0)
             pending_tray_remove_at(pi);
@@ -1143,6 +1159,9 @@ static void handle_event(XEvent *ev)
     }
 
     case ReparentNotify:
+        if (ev->xreparent.window != g.win &&
+            ev->xreparent.window != g.trigger_win)
+            render_invalidate_underlay_cache();
         if (pending_tray_index(ev->xreparent.window) >= 0) {
             pending_tray_progress();
             break;

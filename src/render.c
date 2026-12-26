@@ -9,6 +9,7 @@
 #include <malloc.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -27,6 +28,21 @@ static int s_render_hover; /* whether the frame currently being built is in hove
 static Pixmap s_hover_union;
 static GC s_hover_union_gc;
 static int s_hover_union_active;
+
+/* Server-side copies of the captured background for painting under the dock
+ * when the shape shrinks or the window moves (see underlay_paint_rect). */
+static Pixmap s_hover_bg_px, s_idle_bg_px;
+static int s_hover_bg_px_w, s_hover_bg_px_h;
+static int s_idle_bg_px_w, s_idle_bg_px_h;
+
+/* Client-side snapshot of the last applied bounding mask, used to find the
+ * screen pixels that a shape/window change uncovers. */
+static uint64_t *s_applied_bits, *s_old_bits, *s_new_bits;
+static int s_bits_words, s_bits_rows;
+static int s_applied_valid, s_applied_off, s_applied_union;
+static int s_compositor_checked, s_has_compositor;
+static int s_xerror_installed;
+
 
 /* ------------------------------------------------------------------ */
 /* Small drawing helpers                                              */
@@ -281,8 +297,564 @@ void backdrop_free_hover(void)
         cairo_surface_destroy(g.hover_bg);
         g.hover_bg = NULL;
     }
+    if (s_hover_bg_px) {
+        XFreePixmap(g.dpy, s_hover_bg_px);
+        s_hover_bg_px = 0;
+    }
+    s_hover_bg_px_w = s_hover_bg_px_h = 0;
     g.hover_bg_clean = 0;
     g.hover_bg_shelf_w = 0.0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Background underlay when the dock uncovers the window behind       */
+/* ------------------------------------------------------------------ */
+
+static int underlay_xerror(Display *d, XErrorEvent *e)
+{
+    /* The underlay paints transiently into the windows below the dock.  A
+     * window may vanish or be reshaped between caching its geometry and the
+     * copy, so ignore the expected stale-drawable errors and report others. */
+    if (e->error_code == BadWindow || e->error_code == BadDrawable ||
+        e->error_code == BadMatch || e->error_code == BadValue ||
+        e->error_code == BadAccess)
+        return 0;
+    char buf[128];
+    XGetErrorText(d, e->error_code, buf, sizeof(buf));
+    fprintf(stderr, "macdock: X error: %s (request %d)\n", buf,
+            e->request_code);
+    return 0;
+}
+
+static unsigned long pack_component(unsigned int v, unsigned long mask)
+{
+    if (!mask)
+        return 0;
+    int shift = __builtin_ctzll(mask);
+    unsigned long max = mask >> shift;
+    unsigned long scaled = (v * max + 127UL) / 255UL;
+    return (scaled << shift) & mask;
+}
+
+static void rebuild_bg_pixmap(cairo_surface_t *surf, Pixmap *px, int *pw,
+                              int *ph)
+{
+    if (*px) {
+        XFreePixmap(g.dpy, *px);
+        *px = 0;
+    }
+    *pw = *ph = 0;
+    if (!surf)
+        return;
+    int w = cairo_image_surface_get_width(surf);
+    int h = cairo_image_surface_get_height(surf);
+    if (w <= 0 || h <= 0)
+        return;
+    XImage *img = XCreateImage(g.dpy, g.visual, (unsigned)g.depth, ZPixmap, 0,
+                               NULL, (unsigned)w, (unsigned)h, 32, 0);
+    if (!img)
+        return;
+    img->data = calloc((size_t)img->bytes_per_line, (size_t)h);
+    if (!img->data) {
+        XDestroyImage(img);
+        return;
+    }
+    cairo_surface_flush(surf);
+    const unsigned char *src = cairo_image_surface_get_data(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+    unsigned long rm = g.visual->red_mask;
+    unsigned long gm = g.visual->green_mask;
+    unsigned long bm = g.visual->blue_mask;
+    for (int y = 0; y < h; y++) {
+        const uint32_t *row = (const uint32_t *)(src + (size_t)y * stride);
+        for (int x = 0; x < w; x++) {
+            uint32_t p = row[x];
+            unsigned int r = (p >> 16) & 0xff;
+            unsigned int gg = (p >> 8) & 0xff;
+            unsigned int b = p & 0xff;
+            unsigned long val = pack_component(r, rm) |
+                                pack_component(gg, gm) |
+                                pack_component(b, bm);
+            XPutPixel(img, x, y, val);
+        }
+    }
+    Pixmap pm = XCreatePixmap(g.dpy, g.win, (unsigned)w, (unsigned)h,
+                              (unsigned)g.depth);
+    if (pm) {
+        XPutImage(g.dpy, pm, g.gc, img, 0, 0, 0, 0, (unsigned)w, (unsigned)h);
+        *px = pm;
+        *pw = w;
+        *ph = h;
+    }
+    XDestroyImage(img);
+}
+
+static void bits_ensure(void)
+{
+    int words = (g.win_w + 63) / 64;
+    if (words < 1)
+        words = 1;
+    if (s_applied_bits && s_bits_words == words && s_bits_rows == g.win_h)
+        return;
+    free(s_applied_bits);
+    free(s_old_bits);
+    free(s_new_bits);
+    size_t n = (size_t)words * (size_t)g.win_h;
+    s_applied_bits = calloc(n, sizeof(uint64_t));
+    s_old_bits = calloc(n, sizeof(uint64_t));
+    s_new_bits = calloc(n, sizeof(uint64_t));
+    s_bits_words = words;
+    s_bits_rows = g.win_h;
+    s_applied_valid = 0;
+    s_applied_union = 0;
+}
+
+static void mask_bits_snapshot(Pixmap pm, uint64_t *bits)
+{
+    bits_ensure();
+    memset(bits, 0, (size_t)s_bits_words * (size_t)s_bits_rows * sizeof(uint64_t));
+    if (!pm)
+        return;
+    XImage *img = XGetImage(g.dpy, pm, 0, 0, (unsigned)g.win_w,
+                            (unsigned)g.win_h, 1, ZPixmap);
+    if (!img)
+        return;
+    if (img->bits_per_pixel == 1 && img->data) {
+        int lsb = (img->bitmap_bit_order == LSBFirst);
+        for (int y = 0; y < s_bits_rows && y < img->height; y++) {
+            const unsigned char *row =
+                (const unsigned char *)img->data + (size_t)y * img->bytes_per_line;
+            uint64_t *out = bits + (size_t)y * s_bits_words;
+            for (int x = 0; x < g.win_w && x < img->width; x++) {
+                int bit = lsb ? ((row[x >> 3] >> (x & 7)) & 1)
+                              : ((row[x >> 3] >> (7 - (x & 7))) & 1);
+                if (bit)
+                    out[x >> 6] |= 1ULL << (x & 63);
+            }
+        }
+    } else {
+        for (int y = 0; y < s_bits_rows && y < img->height; y++) {
+            uint64_t *out = bits + (size_t)y * s_bits_words;
+            for (int x = 0; x < g.win_w && x < img->width; x++) {
+                if (XGetPixel(img, x, y) & 1)
+                    out[x >> 6] |= 1ULL << (x & 63);
+            }
+        }
+    }
+    XDestroyImage(img);
+}
+
+typedef struct {
+    int x0, y0, x1, y1; /* screen rectangle, exclusive right/bottom */
+} ExposedRect;
+
+
+#define MAX_EXPOSED_RECTS 4096
+static ExposedRect s_exposed[MAX_EXPOSED_RECTS];
+
+typedef struct {
+    int x0, x1, y0, y1;
+} ActiveRect;
+
+static int collect_exposed(const uint64_t *ob, int ooff, const uint64_t *nb,
+                           int noff, ExposedRect *out, int cap)
+{
+    int nout = 0;
+    ActiveRect active[256];
+    int na = 0;
+    int y0 = g.win_y + (ooff < noff ? ooff : noff);
+    int y1 = g.win_y + (ooff > noff ? ooff : noff) + g.win_h;
+    if (y0 < 0) y0 = 0;
+    if (y1 > g.sh) y1 = g.sh;
+
+    for (int sy = y0; sy < y1; sy++) {
+        int orow = sy - g.win_y - ooff;
+        int nrow = sy - g.win_y - noff;
+        const uint64_t *op = (ob && orow >= 0 && orow < s_bits_rows)
+                                 ? ob + (size_t)orow * s_bits_words : NULL;
+        const uint64_t *np = (nb && nrow >= 0 && nrow < s_bits_rows)
+                                 ? nb + (size_t)nrow * s_bits_words : NULL;
+        int cur_x0[256], cur_x1[256], nc = 0;
+        for (int w = 0; w < s_bits_words; w++) {
+            uint64_t diff = (op ? op[w] : 0) & ~(np ? np[w] : 0);
+            if (!diff)
+                continue;
+            if (w == s_bits_words - 1 && (g.win_w & 63)) {
+                diff &= (1ULL << (g.win_w & 63)) - 1;
+            }
+            while (diff) {
+                int start = __builtin_ctzll(diff);
+                uint64_t shifted = diff >> start;
+                int len = 0;
+                while ((shifted & 1ULL) && len < 64 - start) {
+                    len++;
+                    shifted >>= 1;
+                }
+                if (len <= 0)
+                    break;
+                int xa = w * 64 + start;
+                int xb = xa + len;
+                if (xb > g.win_w) xb = g.win_w;
+                if (nc < 256) {
+                    cur_x0[nc] = xa;
+                    cur_x1[nc] = xb;
+                    nc++;
+                }
+                if (len >= 64)
+                    diff = 0;
+                else
+                    diff &= ~(((1ULL << len) - 1) << start);
+            }
+        }
+        ActiveRect next[256];
+        int nn = 0;
+        for (int i = 0; i < nc; i++) {
+            int found = -1;
+            for (int j = 0; j < na; j++) {
+                if (active[j].y1 >= 0 && active[j].x0 == cur_x0[i] &&
+                    active[j].x1 == cur_x1[i] && active[j].y1 == sy) {
+                    found = j;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                ActiveRect a = active[found];
+                a.y1 = sy + 1;
+                active[found].y1 = -1;
+                if (nn < 256)
+                    next[nn++] = a;
+            } else if (nn < 256) {
+                next[nn].x0 = cur_x0[i];
+                next[nn].x1 = cur_x1[i];
+                next[nn].y0 = sy;
+                next[nn].y1 = sy + 1;
+                nn++;
+            }
+        }
+        for (int j = 0; j < na; j++) {
+            if (active[j].y1 >= 0) {
+                if (nout < cap) {
+                    out[nout].x0 = active[j].x0;
+                    out[nout].x1 = active[j].x1;
+                    out[nout].y0 = active[j].y0;
+                    out[nout].y1 = active[j].y1;
+                    nout++;
+                }
+            }
+        }
+        for (int i = 0; i < nn; i++)
+            active[i] = next[i];
+        na = nn;
+    }
+    for (int j = 0; j < na; j++) {
+        if (active[j].y1 >= 0 && nout < cap) {
+            out[nout].x0 = active[j].x0;
+            out[nout].x1 = active[j].x1;
+            out[nout].y0 = active[j].y0;
+            out[nout].y1 = active[j].y1;
+            nout++;
+        }
+    }
+    return nout;
+}
+
+static int compositor_running(void)
+{
+    if (!s_compositor_checked) {
+        char name[32];
+        snprintf(name, sizeof(name), "_NET_WM_CM_S%d", g.screen);
+        Atom a = XInternAtom(g.dpy, name, False);
+        s_has_compositor = (a != None && XGetSelectionOwner(g.dpy, a) != None);
+        s_compositor_checked = 1;
+    }
+    return s_has_compositor;
+}
+
+typedef struct {
+    Window win;
+    int x, y, w, h;
+} UnderlayTarget;
+
+static UnderlayTarget s_utargets[256];
+static int s_nutargets;
+static int s_utargets_dirty = 1;
+
+void render_invalidate_underlay_cache(void)
+{
+    s_utargets_dirty = 1;
+}
+
+static void underlay_collect_window(Window w)
+{
+    if (s_nutargets >= 256)
+        return;
+    XWindowAttributes wa;
+    if (!XGetWindowAttributes(g.dpy, w, &wa))
+        return;
+    if (wa.map_state != IsViewable || wa.class != InputOutput)
+        return;
+    int ax = 0, ay = 0;
+    Window child = None;
+    if (w != g.root &&
+        !XTranslateCoordinates(g.dpy, w, g.root, 0, 0, &ax, &ay, &child))
+        return;
+    if (wa.depth == g.depth) {
+        UnderlayTarget *t = &s_utargets[s_nutargets++];
+        t->win = w;
+        t->x = ax;
+        t->y = ay;
+        t->w = wa.width;
+        t->h = wa.height;
+    }
+    Window rr, pp, *kids = NULL;
+    unsigned int n = 0;
+    if (XQueryTree(g.dpy, w, &rr, &pp, &kids, &n) && kids) {
+        for (unsigned int i = 0; i < n; i++)
+            underlay_collect_window(kids[i]);
+        XFree(kids);
+    }
+}
+
+static void underlay_refresh_targets(void)
+{
+    s_nutargets = 0;
+    Window rr, pp, *kids = NULL;
+    unsigned int n = 0;
+    if (XQueryTree(g.dpy, g.root, &rr, &pp, &kids, &n) && kids) {
+        int dock_idx = -1;
+        for (unsigned int i = 0; i < n; i++) {
+            if (kids[i] == g.win) {
+                dock_idx = (int)i;
+                break;
+            }
+        }
+        if (dock_idx > 0) {
+            for (int i = 0; i < dock_idx; i++) {
+                if (kids[i] == g.trigger_win)
+                    continue;
+                underlay_collect_window(kids[i]);
+            }
+        }
+        XFree(kids);
+    }
+    s_utargets_dirty = 0;
+}
+
+static void underlay_prepare(void)
+{
+    if (!g.window_mapped)
+        return;
+    if (!s_xerror_installed) {
+        XSetErrorHandler(underlay_xerror);
+        s_xerror_installed = 1;
+    }
+    if (compositor_running())
+        return;
+    if (s_utargets_dirty)
+        underlay_refresh_targets();
+}
+
+static void underlay_paint_rects(const ExposedRect *rects, int n)
+{
+    if (n <= 0 || !g.window_mapped || compositor_running())
+        return;
+    if (!s_xerror_installed) {
+        XSetErrorHandler(underlay_xerror);
+        s_xerror_installed = 1;
+    }
+
+    for (int i = 0; i < n; i++) {
+        int sx = rects[i].x0, sy = rects[i].y0;
+        int sw = rects[i].x1 - rects[i].x0;
+        int sh = rects[i].y1 - rects[i].y0;
+        if (sw <= 0 || sh <= 0)
+            continue;
+        Pixmap src = 0;
+        int bgx = 0, bgy = 0, bgw = 0, bgh = 0;
+        if (s_idle_bg_px) {
+            int ix = g.win_x + g.idle_bg_x;
+            int iy = g.win_y + g.idle_bg_y;
+            if (sx >= ix && sy >= iy && sx + sw <= ix + s_idle_bg_px_w &&
+                sy + sh <= iy + s_idle_bg_px_h) {
+                src = s_idle_bg_px;
+                bgx = ix; bgy = iy;
+                bgw = s_idle_bg_px_w; bgh = s_idle_bg_px_h;
+            }
+        }
+        if (!src && s_hover_bg_px) {
+            int ix = g.win_x;
+            int iy = g.win_y;
+            if (sx >= ix && sy >= iy && sx + sw <= ix + s_hover_bg_px_w &&
+                sy + sh <= iy + s_hover_bg_px_h) {
+                src = s_hover_bg_px;
+                bgx = ix; bgy = iy;
+                bgw = s_hover_bg_px_w; bgh = s_hover_bg_px_h;
+            }
+        }
+        if (!src)
+            continue;
+        for (int t = 0; t < s_nutargets; t++) {
+            const UnderlayTarget *ut = &s_utargets[t];
+            int ix0 = sx > ut->x ? sx : ut->x;
+            int iy0 = sy > ut->y ? sy : ut->y;
+            int ix1 = (sx + sw) < (ut->x + ut->w) ? (sx + sw) : (ut->x + ut->w);
+            int iy1 = (sy + sh) < (ut->y + ut->h) ? (sy + sh) : (ut->y + ut->h);
+            if (ix0 >= ix1 || iy0 >= iy1)
+                continue;
+            XCopyArea(g.dpy, src, ut->win, g.gc, ix0 - bgx, iy0 - bgy,
+                      (unsigned)(ix1 - ix0), (unsigned)(iy1 - iy0),
+                      ix0 - ut->x, iy0 - ut->y);
+        }
+        if (g.depth == DefaultDepth(g.dpy, g.screen) &&
+            sx >= bgx && sy >= bgy && sx + sw <= bgx + bgw &&
+            sy + sh <= bgy + bgh) {
+            XCopyArea(g.dpy, src, g.root, g.gc, sx - bgx, sy - bgy,
+                      (unsigned)sw, (unsigned)sh, sx, sy);
+        }
+    }
+}
+
+static void add_bits_bbox(const uint64_t *bits, int off, ExposedRect *out,
+                          int *nout, int cap)
+{
+    if (!bits)
+        return;
+    int bx0 = g.win_w, bx1 = 0, by0 = g.win_h, by1 = 0;
+    for (int y = 0; y < s_bits_rows; y++) {
+        const uint64_t *row = bits + (size_t)y * s_bits_words;
+        int rx0 = -1, rx1 = -1;
+        for (int w = 0; w < s_bits_words; w++) {
+            uint64_t v = row[w];
+            if (!v)
+                continue;
+            int a = __builtin_ctzll(v);
+            int b = 63 - __builtin_clzll(v);
+            int xa = w * 64 + a;
+            int xb = w * 64 + b + 1;
+            if (xa < 0) xa = 0;
+            if (xb > g.win_w) xb = g.win_w;
+            if (xa < g.win_w) {
+                if (rx0 < 0 || xa < rx0) rx0 = xa;
+                if (xb > rx1) rx1 = xb;
+            }
+        }
+        if (rx0 >= 0) {
+            if (rx0 < bx0) bx0 = rx0;
+            if (rx1 > bx1) bx1 = rx1;
+            if (y < by0) by0 = y;
+            if (y + 1 > by1) by1 = y + 1;
+        }
+    }
+    if (bx0 >= bx1 || by0 >= by1 || *nout >= cap)
+        return;
+    int sx0 = g.win_x + bx0;
+    int sx1 = g.win_x + bx1;
+    int sy0 = g.win_y + off + by0;
+    int sy1 = g.win_y + off + by1;
+    if (sx0 < 0) sx0 = 0;
+    if (sy0 < 0) sy0 = 0;
+    if (sx1 > g.sw) sx1 = g.sw;
+    if (sy1 > g.sh) sy1 = g.sh;
+    if (sx0 >= sx1 || sy0 >= sy1)
+        return;
+    out[*nout].x0 = sx0;
+    out[*nout].y0 = sy0;
+    out[*nout].x1 = sx1;
+    out[*nout].y1 = sy1;
+    (*nout)++;
+}
+
+static void apply_bounding_tight(Pixmap mask)
+{
+    bits_ensure();
+    if (!g.window_mapped) {
+        XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, mask, ShapeSet);
+        mask_bits_snapshot(mask, s_applied_bits);
+        s_applied_valid = 1;
+        s_applied_union = 0;
+        s_applied_off = 0;
+        return;
+    }
+    const uint64_t *oldbits = NULL;
+    int was_union = s_applied_union;
+    if (s_applied_valid) {
+        if (was_union) {
+            mask_bits_snapshot(s_hover_union, s_old_bits);
+            oldbits = s_old_bits;
+        } else {
+            oldbits = s_applied_bits;
+        }
+    }
+    mask_bits_snapshot(mask, s_new_bits);
+    if (s_applied_valid && !was_union &&
+        memcmp(s_applied_bits, s_new_bits,
+               (size_t)s_bits_words * (size_t)s_bits_rows * sizeof(uint64_t)) == 0)
+        return;
+    int nrects = 0;
+    if (oldbits) {
+        add_bits_bbox(oldbits, s_applied_off, s_exposed, &nrects,
+                      MAX_EXPOSED_RECTS);
+        add_bits_bbox(s_new_bits, s_applied_off, s_exposed, &nrects,
+                      MAX_EXPOSED_RECTS);
+    }
+    if (nrects > 0)
+        underlay_prepare();
+    XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, mask, ShapeSet);
+    if (nrects > 0)
+        underlay_paint_rects(s_exposed, nrects);
+    memcpy(s_applied_bits, s_new_bits,
+           (size_t)s_bits_words * (size_t)s_bits_rows * sizeof(uint64_t));
+    s_applied_valid = 1;
+    s_applied_union = 0;
+}
+
+static void apply_bounding_union(void)
+{
+    if (!s_hover_union || !s_hover_union_gc) {
+        s_hover_union = XCreatePixmap(g.dpy, g.win, (unsigned)g.win_w,
+                                      (unsigned)g.win_h, 1);
+        s_hover_union_gc = XCreateGC(g.dpy, s_hover_union, 0, NULL);
+        XSetFunction(g.dpy, s_hover_union_gc, GXor);
+        XSetForeground(g.dpy, s_hover_union_gc, 1);
+        XSetBackground(g.dpy, s_hover_union_gc, 0);
+    }
+    if (!s_hover_union_active) {
+        XSetForeground(g.dpy, g.mask_gc, 0);
+        XFillRectangle(g.dpy, s_hover_union, g.mask_gc, 0, 0,
+                       (unsigned)g.win_w, (unsigned)g.win_h);
+        s_hover_union_active = 1;
+    }
+    XCopyArea(g.dpy, g.mask, s_hover_union, s_hover_union_gc, 0, 0,
+              (unsigned)g.win_w, (unsigned)g.win_h, 0, 0);
+    XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, s_hover_union,
+                      ShapeSet);
+    s_applied_union = 1;
+}
+
+static void apply_window_offset(int off)
+{
+    if (off == s_applied_off)
+        return;
+    bits_ensure();
+    const uint64_t *bits = NULL;
+    if (s_applied_valid) {
+        if (s_applied_union) {
+            mask_bits_snapshot(s_hover_union, s_old_bits);
+            bits = s_old_bits;
+        } else {
+            bits = s_applied_bits;
+        }
+    }
+    int nrects = 0;
+    if (bits)
+        nrects = collect_exposed(bits, s_applied_off, bits, off, s_exposed,
+                                 MAX_EXPOSED_RECTS);
+    if (nrects > 0)
+        underlay_prepare();
+    XMoveWindow(g.dpy, g.win, g.win_x, g.win_y + off);
+    if (nrects > 0)
+        underlay_paint_rects(s_exposed, nrects);
+    s_applied_off = off;
 }
 
 static cairo_surface_t *fallback_background(int w, int h)
@@ -397,6 +969,8 @@ void backdrop_capture_idle(void)
     g.idle_bg_w = sw;
     g.idle_bg_h = sh;
     g.idle_bg_shelf_w = g.shelf_tw;
+    rebuild_bg_pixmap(g.idle_bg, &s_idle_bg_px, &s_idle_bg_px_w,
+                      &s_idle_bg_px_h);
 }
 
 /*
@@ -492,6 +1066,8 @@ static void ensure_idle_bg(void)
     g.idle_bg_w = nw;
     g.idle_bg_h = nh;
     g.idle_bg_shelf_w = g.shelf_tw;
+    rebuild_bg_pixmap(g.idle_bg, &s_idle_bg_px, &s_idle_bg_px_w,
+                      &s_idle_bg_px_h);
 }
 
 /*
@@ -510,6 +1086,8 @@ void backdrop_refresh_hover(void)
         s = fallback_background(g.win_w, g.win_h);
     g.hover_bg = s;
     g.hover_bg_shelf_w = g.shelf_w;
+    rebuild_bg_pixmap(g.hover_bg, &s_hover_bg_px, &s_hover_bg_px_w,
+                      &s_hover_bg_px_h);
 }
 
 /*
@@ -718,7 +1296,7 @@ static void apply_shape_common(void)
     s_hover_union_active = 0;
     build_shelf_mask();
     XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
-    XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, g.mask, ShapeSet);
+    apply_bounding_tight(g.mask);
 }
 
 static void mask_add_rect(XRectangle *r, int x, int y, int w, int h)
@@ -909,34 +1487,21 @@ static void apply_hover_shapes(void)
     XShapeCombineMask(g.dpy, g.win, ShapeInput, 0, 0, g.mask, ShapeSet);
 
     /* Bounding shape: shelf silhouette plus the actual alpha silhouettes of
-     * lifted icons and the tooltip, accumulated into a grow-only union for
-     * the hover session so animated silhouettes never shrink the shape and
-     * uncover the window behind (which makes slow-repainting windows flash
-     * black). */
+     * lifted icons and the tooltip.  While the layout is animating, grow a
+     * single union so silhouettes never shrink and uncover the window behind.
+     * Once settled, tighten to the exact silhouette and paint the uncovered
+     * pixels from the captured background so the window behind does not flash
+     * black while it repaints. */
     build_shelf_mask();
     for (int i = 0; i < g.napps; i++)
         fill_icon_silhouette(g.apps[i]);
     double tx, ty, tw, th;
     if (tooltip_geometry(&tx, &ty, &tw, &th))
         fill_tooltip_silhouette(tx, ty);
-    if (!s_hover_union || !s_hover_union_gc) {
-        s_hover_union = XCreatePixmap(g.dpy, g.win, (unsigned)g.win_w,
-                                      (unsigned)g.win_h, 1);
-        s_hover_union_gc = XCreateGC(g.dpy, s_hover_union, 0, NULL);
-        XSetFunction(g.dpy, s_hover_union_gc, GXor);
-        XSetForeground(g.dpy, s_hover_union_gc, 1);
-        XSetBackground(g.dpy, s_hover_union_gc, 0);
-    }
-    if (!s_hover_union_active) {
-        XSetForeground(g.dpy, g.mask_gc, 0);
-        XFillRectangle(g.dpy, s_hover_union, g.mask_gc, 0, 0,
-                       (unsigned)g.win_w, (unsigned)g.win_h);
-        s_hover_union_active = 1;
-    }
-    XCopyArea(g.dpy, g.mask, s_hover_union, s_hover_union_gc, 0, 0,
-              (unsigned)g.win_w, (unsigned)g.win_h, 0, 0);
-    XShapeCombineMask(g.dpy, g.win, ShapeBounding, 0, 0, s_hover_union,
-                      ShapeSet);
+    if (g.animating)
+        apply_bounding_union();
+    else
+        apply_bounding_tight(g.mask);
 }
 
 /* Cache the last idle bounding box so unchanged frames do not poke the X
@@ -1642,12 +2207,8 @@ static void present_frame(int want_hover, double now)
     /* Slide the whole shaped window for auto-hide / reveal.  Moving the window
      * moves its cached content as one unit, so there is no per-frame shape
      * clipping or redraw flicker. */
-    static int last_move_off = -99999;
     int off = (int)lround(g.hide_pos);
-    if (off != last_move_off) {
-        XMoveWindow(g.dpy, g.win, g.win_x, g.win_y + off);
-        last_move_off = off;
-    }
+    apply_window_offset(off);
     XFlush(g.dpy);
 }
 
@@ -1895,6 +2456,13 @@ void cache_free(void)
     if (s_hover_union) { XFreePixmap(g.dpy, s_hover_union); s_hover_union = 0; }
     if (s_hover_union_gc) { XFreeGC(g.dpy, s_hover_union_gc); s_hover_union_gc = NULL; }
     s_hover_union_active = 0;
+    if (s_idle_bg_px) { XFreePixmap(g.dpy, s_idle_bg_px); s_idle_bg_px = 0; }
+    s_idle_bg_px_w = s_idle_bg_px_h = 0;
+    free(s_applied_bits); s_applied_bits = NULL;
+    free(s_old_bits); s_old_bits = NULL;
+    free(s_new_bits); s_new_bits = NULL;
+    s_bits_words = s_bits_rows = 0;
+    s_applied_valid = s_applied_union = s_applied_off = 0;
     if (g.shelf_surf) { cairo_surface_destroy(g.shelf_surf); g.shelf_surf = NULL; }
     if (g.idle_bg) { cairo_surface_destroy(g.idle_bg); g.idle_bg = NULL; }
     backdrop_free_hover();
