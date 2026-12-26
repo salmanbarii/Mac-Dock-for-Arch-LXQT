@@ -29,11 +29,11 @@ that strip into a floating glass shelf in the middle of the bottom edge:
   the shelf during the slide starts hover as soon as it lands. The dock stays
   up while the cursor is on the bottom edge, the shelf, or a tray icon, and
   slides away again when you leave.
-- **Live rounded corners** — the glass shelf is drawn as an anti-aliased
-  Cairo surface with a 2 px transparent margin, and while idle the X bounding
-  shape follows the rounded shelf silhouette itself. The real desktop shows
-  through the corners live, even without a compositor and even when windows
-  move or change behind a visible dock.
+- **Smooth rounded corners** — the glass shelf is drawn as an anti-aliased
+  Cairo surface with a 2 px transparent margin, and the X bounding/input shape
+  follows the rendered anti-aliased silhouette rather than a coarse integer
+  arc. Corners stay smoothly curved with or without a compositor, and the
+  outer desktop keeps showing live outside the shelf.
 - **Glass shelf** — deep slate glass with cool light pools, top sheen, rim
   light and crisp inner highlights. It is a self-contained surface, so it looks
   good over a dark editor, a bright browser or the desktop.
@@ -250,13 +250,16 @@ Rendering details worth knowing:
   that slice backs the anti-aliasing fringe, stays screen-aligned under the
   shelf while it slides, and erases the old shelf silhouette from the hover
   capture when the shelf shrinks. The
-  idle bounding and input shapes both follow the rounded shelf silhouette, so
-  the real desktop is visible through the corners live and the 2 px margin is
-  click-through. While hovering, a single `XGetImage` captures the live content
-  behind the dock window and is replayed under the lifted icons and tooltip.
-  The bounding shape expands only to the shelf silhouette plus the opaque
-  alpha silhouettes of the lifted icons and the tooltip pill, so transparent
-  corners and the rest of the desktop keep showing the live screen.
+  idle bounding and input shapes are derived from the shelf surface's
+  anti-aliased alpha: every pixel the curve touches is inside the 1-bit shape,
+  so Cairo's partial coverage blends into the captured bytes instead of being
+  clipped by a stair-stepped integer arc. The outer 2 px margin stays
+  click-through and the live desktop shows immediately outside the shelf.
+  While hovering, a single `XGetImage` captures the live content behind the
+  dock window and is replayed under the lifted icons and tooltip. The bounding
+  shape expands only to the shelf silhouette plus the opaque alpha silhouettes
+  of the lifted icons and the tooltip pill, so transparent corners and the
+  rest of the desktop keep showing the live screen.
 - **No black flashes over the window behind:** the back buffer is the window
   background pixmap, and frames are rendered into it *before* the bounding
   shape changes so newly exposed pixels of the dock itself come from the fresh
@@ -330,16 +333,15 @@ Rendering details worth knowing:
 - X11 only. Multi-monitor setups are rendered on the default X screen's bottom
   strip; changing resolution/rotation needs a dock restart.
 - There is no outer drop shadow outside the shelf (that needs a compositor).
-  The shelf's rounded outline is clipped by a 1-bit X shape while idle, and the
-  few anti-aliasing pixels just inside that outline use the background slice
-  captured when the dock was hidden/unmapped. If content directly behind those
-  border pixels changes while the dock stays visible, a thin 1 px fringe can
-  lag until the next reveal or hover; the corners themselves show the live
-  desktop. Hover/tooltip overflow always uses a fresh capture. Without a
-  compositor the anti-black-flash underlay briefly paints that captured
-  background into the repainting window below before the application paints
-  over it; with a compositor it is skipped because redirected windows keep
-  their own contents.
+  The shelf's anti-aliased rounded outline uses the background slice captured
+  when the dock was hidden/unmapped for its subpixel edge pixels; the rest of
+  the corner shows the live desktop. If content directly behind those border
+  pixels changes while the dock stays visible, a thin 1 px fringe can lag
+  until the next reveal or hover. Hover/tooltip overflow always uses a fresh
+  capture. Without a compositor the anti-black-flash underlay briefly paints
+  that captured background into the repainting window below before the
+  application paints over it; with a compositor it is skipped because
+  redirected windows keep their own contents.
 - With `auto_hide=1` the bottom `bottom_gap` pixels of the screen (5 px by
   default) belong to the input-only trigger strip, so clicks in that thin strip
   activate the dock instead of passing to a window below. Set `auto_hide=0` if
