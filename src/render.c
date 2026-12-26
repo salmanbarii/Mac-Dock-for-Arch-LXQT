@@ -846,9 +846,17 @@ static void apply_window_offset(int off)
         }
     }
     int nrects = 0;
-    if (bits)
+    if (bits) {
         nrects = collect_exposed(bits, s_applied_off, bits, off, s_exposed,
                                  MAX_EXPOSED_RECTS);
+        /* XMoveWindow on a shaped window exposes the old bounding-shape box on
+         * the windows below, including the transparent corner spandrels that
+         * were never part of the rounded mask.  Include that box in the
+         * underlay so those corners are restored from the captured background
+         * instead of flashing the underlying app's black background. */
+        add_bits_bbox(bits, s_applied_off, s_exposed, &nrects,
+                      MAX_EXPOSED_RECTS);
+    }
     if (nrects > 0)
         underlay_prepare();
     XMoveWindow(g.dpy, g.win, g.win_x, g.win_y + off);

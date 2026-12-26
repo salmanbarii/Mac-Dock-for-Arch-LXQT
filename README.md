@@ -283,11 +283,14 @@ Rendering details worth knowing:
   before the whole window slides away via `XMoveWindow`. The window keeps its
   rounded shelf shape throughout the slide and its background slice is drawn
   screen-aligned, so animated desktop content behind the shelf does not leave
-  a stale rectangular band or ghosted corners. Each row uncovered by the move
-  (and the hover-shape trim before it) is also filled with the captured
-  background on the window below before the frame is flushed, avoiding black
-  bands while that window repaints. A 127 px-tall shaped window moves as one
-  unit, so there is no per-frame shape clipping during the slide.
+  a stale rectangular band or ghosted corners. `XMoveWindow` on a shaped
+  window exposes the old shape's whole bounding box on the window below,
+  including the transparent corner spandrels outside the rounded mask, so
+  each uncovered row and that full old box are filled with the captured
+  background on the window below before the frame is flushed. This avoids
+  both black bands and one-frame black corner wedges while that window
+  repaints. A 127 px-tall shaped window moves as one unit, so there is no
+  per-frame shape clipping during the slide.
   The
   bottom trigger is a tiny `InputOnly` window that is re-raised above newly
   mapped windows while the dock is hidden; pointer queries on the root prevent
