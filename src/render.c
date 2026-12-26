@@ -1270,6 +1270,56 @@ static void build_shelf_mask(void)
     XFillRectangle(g.dpy, g.mask, g.mask_gc, 0, 0, (unsigned)g.win_w, (unsigned)g.win_h);
     XSetForeground(g.dpy, g.mask_gc, 1);
 
+    /* An X shape mask is 1 bit, so clipping to an integer rounded rectangle
+     * makes the shelf corners stair-step.  Instead, include every pixel the
+     * anti-aliased Cairo shelf touches: its partial coverage then blends into
+     * the captured backdrop inside the mask, keeping the corners smooth
+     * without a compositor. */
+    if (g.shelf_surf &&
+        cairo_image_surface_get_format(g.shelf_surf) == CAIRO_FORMAT_ARGB32 &&
+        fabs(g.shelf_surf_w - g.shelf_w) <= 0.05) {
+        int iw = cairo_image_surface_get_width(g.shelf_surf);
+        int ih = cairo_image_surface_get_height(g.shelf_surf);
+        double raw_x = (g.sw - g.shelf_w) * 0.5 - SHELF_AA_MARGIN;
+        double raw_y = g.shelf_y - SHELF_AA_MARGIN;
+        int ox = (int)floor(raw_x);
+        int oy = (int)floor(raw_y);
+        cairo_surface_flush(g.shelf_surf);
+        const unsigned char *data = cairo_image_surface_get_data(g.shelf_surf);
+        int stride = cairo_image_surface_get_stride(g.shelf_surf);
+        if (data && iw > 0 && ih > 0) {
+            for (int y = 0; y < ih; y++) {
+                int wy = oy + y;
+                if (wy < 0 || wy >= g.win_h)
+                    continue;
+                const uint32_t *row =
+                    (const uint32_t *)(data + (size_t)y * stride);
+                int run = -1;
+                for (int x = 0; x <= iw; x++) {
+                    int visible = 0;
+                    if (x < iw) {
+                        int wx = ox + x;
+                        if (wx >= 0 && wx < g.win_w)
+                            visible = (row[x] >> 24) != 0;
+                    }
+                    if (visible && run < 0) {
+                        run = x;
+                    } else if (!visible && run >= 0) {
+                        int wx0 = ox + run;
+                        int wx1 = ox + x;
+                        if (wx0 < 0) wx0 = 0;
+                        if (wx1 > g.win_w) wx1 = g.win_w;
+                        if (wx1 > wx0)
+                            XFillRectangle(g.dpy, g.mask, g.mask_gc, wx0, wy,
+                                           (unsigned)(wx1 - wx0), 1);
+                        run = -1;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     double sx = (g.sw - g.shelf_w) * 0.5;
     int x = (int)floor(sx);
     int w = (int)ceil(g.shelf_w);
